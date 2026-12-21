@@ -38,6 +38,10 @@ GW_HWNDNEXT = 2
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
 PANEL_ALPHA = 0.85
+HWND_TOPMOST = -1
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
 MIN_SELECTION = 10
 HANDLE_RADIUS = 4
 RESIZE_CURSORS = {
@@ -71,6 +75,16 @@ try:
     _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     _user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
     _user32.GetClassNameW.restype = ctypes.c_int
+    _user32.SetWindowPos.argtypes = (
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    )
+    _user32.SetWindowPos.restype = wintypes.BOOL
     _dwmapi.DwmGetWindowAttribute.argtypes = (
         wintypes.HWND,
         wintypes.DWORD,
@@ -372,6 +386,7 @@ class Overlay:
         self.panel_body = None
         self.panel_pill = None
         self.panel_size = (0, 0)
+        self.panel_full_size = (0, 0)
         self.panel_copy_center = 0
         self.panel_size_label = None
         self.handles = {}
@@ -443,6 +458,7 @@ class Overlay:
         win.bind_all("<Control-KeyPress>", self._ctrl_key)
         win.bind_all("<KeyPress-w>", self._key_wrap)
         win.bind_all("<KeyPress-W>", self._key_wrap)
+        win.bind("<FocusIn>", lambda _e: win.after_idle(self._raise_panel))
         win.bind_all("<Left>", lambda e: self._arrow_key(e, -1, 0))
         win.bind_all("<Right>", lambda e: self._arrow_key(e, 1, 0))
         win.bind_all("<Up>", lambda e: self._arrow_key(e, 0, -1))
@@ -484,6 +500,7 @@ class Overlay:
         self.panel_body = None
         self.panel_pill = None
         self.panel_size = (0, 0)
+        self.panel_full_size = (0, 0)
         self.panel_copy_center = 0
         self.panel_size_label = None
         self.handles = {}
@@ -545,6 +562,7 @@ class Overlay:
         self.panel_body = None
         self.panel_pill = None
         self.panel_size = (0, 0)
+        self.panel_full_size = (0, 0)
         self.panel_copy_center = 0
         self.panel_size_label = None
         self.handles = {}
@@ -555,6 +573,9 @@ class Overlay:
 
     def _down(self, event):
         if self.panel is not None:
+            self._raise_panel()
+            if self.win is not None:
+                self.win.after_idle(self._raise_panel)
             if self.tool is None and not self.text_edit:
                 handle = self._handle_at(event.x, event.y)
                 if handle:
@@ -614,6 +635,8 @@ class Overlay:
         )
 
     def _up(self, event):
+        if self.panel is not None:
+            self._raise_panel()
         if self.resizing:
             self.resizing = None
             self.undo_stack = []
@@ -1295,6 +1318,7 @@ class Overlay:
             elif self.tool == "spotlight":
                 text = "Акцент: выделите область, остальное затемнится   ·   Esc — закрыть"
             self.canvas.itemconfigure(self.hint, text=text)
+        self._raise_panel()
 
     # --- color picker --------------------------------------------------
 
@@ -1368,6 +1392,33 @@ class Overlay:
             self.panel_body.pack(padx=1, pady=1)
         self._measure_panel()
         self._place_panel()
+        self._raise_panel()
+
+    def _raise_panel(self):
+        panel = self.panel
+        if panel is None:
+            return
+        try:
+            panel.attributes("-topmost", True)
+        except Exception:
+            pass
+        try:
+            panel.lift()
+        except Exception:
+            pass
+        try:
+            hwnd = _user32.GetAncestor(panel.winfo_id(), GA_ROOT) or panel.winfo_id()
+            _user32.SetWindowPos(
+                hwnd,
+                wintypes.HWND(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        except Exception:
+            pass
 
     def _measure_panel(self):
         frame = self.panel_frame
@@ -1403,23 +1454,41 @@ class Overlay:
         if panel is None or not self.box or not getattr(self, "panel_size", (0, 0))[0]:
             return
         pw, ph = self.panel_size
-        x1, y1, x2, y2 = self.box
-        anchor_x = self.panel_anchor[0] if self.panel_anchor else self.vx + x2
+        full_pw, full_ph = getattr(self, "panel_full_size", (0, 0))
+        if full_pw <= 0 or full_ph <= 0:
+            full_pw, full_ph = pw, ph
+        anchor_x = self.panel_anchor[0] if self.panel_anchor else self.vx + self.box[2]
         x, y = panel_position(
             anchor_x,
             self.box,
-            pw,
-            ph,
+            full_pw,
+            full_ph,
             self.vx,
             self.vy,
             self.vw,
             self.vh,
             center=self.panel_copy_center,
         )
+        if self.collapsed:
+            # Keep the mini button's right edge on the full panel's right edge.
+            x = x + full_pw - pw
+            _, y = panel_position(
+                anchor_x,
+                self.box,
+                pw,
+                ph,
+                self.vx,
+                self.vy,
+                self.vw,
+                self.vh,
+            )
         try:
             panel.geometry(f"{pw}x{ph}+{x}+{y}")
+            # Flush before raising: raising inside a button click drops a pending move.
+            panel.update_idletasks()
         except Exception:
             pass
+        self._raise_panel()
 
     def _show_panel(self, x1, y1, x2, y2):
         panel = tk.Toplevel(self.win or self.master)
@@ -1524,13 +1593,11 @@ class Overlay:
                 break
             offset += left + child.winfo_reqwidth() + right
         self.panel_size = (pw, ph)
+        self.panel_full_size = (pw, ph)
         self.panel_copy_center = copy_center
         self._place_panel()
         panel.deiconify()
-        try:
-            panel.lift()
-        except Exception:
-            pass
+        self._raise_panel()
 
     def _act(self, action):
         if self.text_edit:
