@@ -23,6 +23,7 @@ DEFAULTS = {
     "wrap_default": False,
     "wrap_padding": 36,
     "wrap_radius": 16,
+    "grain_strength": 9,
     "accent_color": "#0A84FF",
 }
 

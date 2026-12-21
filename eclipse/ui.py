@@ -364,6 +364,7 @@ class MainWindow:
             (
                 ("Отступы обёртки, px", "wrap_padding", 36),
                 ("Радиус скругления, px", "wrap_radius", 16),
+                ("Сила шума, %", "grain_strength", 9),
             ),
             start=1,
         ):
@@ -373,9 +374,9 @@ class MainWindow:
             _entry(editor, textvariable=var, width=90).grid(
                 row=index, column=1, sticky="w", pady=6, padx=(0, 12)
             )
-        self._settings_label(editor, "Цвет акцента по умолчанию", 3)
+        self._settings_label(editor, "Цвет акцента по умолчанию", 4)
         palette = ctk.CTkFrame(editor, fg_color="transparent")
-        palette.grid(row=3, column=1, columnspan=2, sticky="w", padx=(0, 12), pady=(6, 12))
+        palette.grid(row=4, column=1, columnspan=2, sticky="w", padx=(0, 12), pady=(6, 12))
         color = str(self.app.cfg.get("accent_color", theme.ACCENT))
         self.accent_color = color if any(c == color for _, c in COLORS) else theme.ACCENT
         self.accent_buttons = {}
@@ -439,11 +440,12 @@ class MainWindow:
         try:
             padding = int(self.vars["wrap_padding"].get().strip())
             radius = int(self.vars["wrap_radius"].get().strip())
+            grain = int(self.vars["grain_strength"].get().strip())
         except ValueError:
-            self._status("Отступы и радиус должны быть числами")
+            self._status("Отступы, радиус и шум должны быть числами")
             return
-        if not (0 <= padding <= 200 and 0 <= radius <= 100):
-            self._status("Отступы: 0–200 px, радиус: 0–100 px")
+        if not (0 <= padding <= 200 and 0 <= radius <= 100 and 0 <= grain <= 100):
+            self._status("Отступы: 0–200 px, радиус: 0–100 px, шум: 0–100 %")
             return
         folder = Path(self.vars["save_dir"].get().strip() or config.DEFAULTS["save_dir"])
         try:
@@ -476,6 +478,7 @@ class MainWindow:
             wrap_default=bool(self.wrap_var.get()),
             wrap_padding=padding,
             wrap_radius=radius,
+            grain_strength=grain,
             accent_color=self.accent_color,
         )
         config.save(self.app.cfg)
