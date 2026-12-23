@@ -2,6 +2,8 @@ from PIL import Image, ImageDraw
 
 from .resources import resource_path
 
+BG = (10, 11, 10, 255)
+BORDER = (34, 38, 46, 255)
 ACCENT = (10, 132, 255, 255)
 
 
@@ -11,10 +13,24 @@ def _crescent(size):
     big = size * scale
     img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    margin = round(big * 0.1)
-    draw.ellipse((margin, margin, big - margin, big - margin), fill=ACCENT)
-    # Bite out a circle to leave a crescent (an eclipse).
-    draw.ellipse((big * 0.4, -big * 0.12, big * 1.16, big * 0.74), fill=(0, 0, 0, 0))
+    margin = round(big * 0.04)
+    draw.rounded_rectangle(
+        (margin, margin, big - margin, big - margin),
+        radius=round(big * 0.23),
+        fill=BG,
+        outline=BORDER,
+        width=max(1, round(big * 0.008)),
+    )
+    # Bite a circle out of the moon to leave an eclipse crescent.
+    draw.ellipse(
+        (big * 0.17, big * 0.22, big * 0.77, big * 0.82), fill=(255, 255, 255, 255)
+    )
+    draw.ellipse(
+        (big * 0.34, big * 0.09, big * 0.88, big * 0.63), fill=BG
+    )
+    draw.ellipse(
+        (big * 0.65, big * 0.53, big * 0.75, big * 0.63), fill=ACCENT
+    )
     return img.resize((size, size), Image.LANCZOS)
 
 

@@ -1,6 +1,7 @@
 import ctypes
 import hashlib
 import io
+import struct
 import threading
 import time
 from datetime import datetime
@@ -17,40 +18,83 @@ kernel32.GlobalAlloc.restype = ctypes.c_void_p
 kernel32.GlobalLock.argtypes = (ctypes.c_void_p,)
 kernel32.GlobalLock.restype = ctypes.c_void_p
 kernel32.GlobalUnlock.argtypes = (ctypes.c_void_p,)
+kernel32.GlobalFree.argtypes = (ctypes.c_void_p,)
+kernel32.GlobalFree.restype = ctypes.c_void_p
 user32.SetClipboardData.argtypes = (wintypes.UINT, ctypes.c_void_p)
 user32.SetClipboardData.restype = ctypes.c_void_p
+user32.RegisterClipboardFormatW.argtypes = (wintypes.LPCWSTR,)
+user32.RegisterClipboardFormatW.restype = wintypes.UINT
 
 CF_DIB = 8
 GMEM_MOVEABLE = 0x0002
+PNG_FORMAT = user32.RegisterClipboardFormatW("PNG")
 
 
 def copy_text(text):
     pyperclip.copy(text)
 
 
-def copy_image(img):
-    """Put a PIL image on the Windows clipboard as CF_DIB."""
+def _dib_bytes(img):
+    """CF_DIB payload: 32-bit BGRA with alpha for transparent images, else 24-bit."""
+    rgba = img.convert("RGBA")
+    has_alpha = rgba.getchannel("A").getextrema()[0] < 255
+    if has_alpha:
+        w, h = rgba.size
+        header = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 32, 0, w * h * 4, 0, 0, 0, 0)
+        pixels = rgba.transpose(Image.Transpose.FLIP_TOP_BOTTOM).tobytes("raw", "BGRA")
+        return header + pixels, True
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, "BMP")
-    dib = buf.getvalue()[14:]  # drop BITMAPFILEHEADER
+    rgba.convert("RGB").save(buf, "BMP")
+    return buf.getvalue()[14:], False  # drop BITMAPFILEHEADER
+
+
+def _alloc_handle(data):
+    handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+    if not handle:
+        raise MemoryError("GlobalAlloc failed")
+    ptr = kernel32.GlobalLock(handle)
+    if not ptr:
+        kernel32.GlobalFree(handle)
+        raise MemoryError("GlobalLock failed")
+    ctypes.memmove(ptr, data, len(data))
+    kernel32.GlobalUnlock(handle)
+    return handle
+
+
+def copy_image(img):
+    """Put a PIL image on the Windows clipboard as CF_DIB, plus PNG when it has alpha."""
+    dib, has_alpha = _dib_bytes(img)
+    png = None
+    if has_alpha:
+        buf = io.BytesIO()
+        img.convert("RGBA").save(buf, "PNG")
+        png = buf.getvalue()
     if not user32.OpenClipboard(None):
         raise OSError("Clipboard is busy")
     try:
         user32.EmptyClipboard()
-        handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(dib))
-        if not handle:
-            raise MemoryError("GlobalAlloc failed")
-        ptr = kernel32.GlobalLock(handle)
-        ctypes.memmove(ptr, dib, len(dib))
-        kernel32.GlobalUnlock(handle)
-        if not user32.SetClipboardData(CF_DIB, handle):
-            raise OSError("SetClipboardData failed")
+        pending = []
+        try:
+            if png is not None:
+                handle = _alloc_handle(png)
+                pending.append(handle)
+                if not user32.SetClipboardData(PNG_FORMAT, handle):
+                    raise OSError("SetClipboardData failed")
+                pending.remove(handle)
+            handle = _alloc_handle(dib)
+            pending.append(handle)
+            if not user32.SetClipboardData(CF_DIB, handle):
+                raise OSError("SetClipboardData failed")
+            pending.remove(handle)
+        finally:
+            for handle in pending:
+                kernel32.GlobalFree(handle)
     finally:
         user32.CloseClipboard()
 
 
 def _image_key(img):
-    return hashlib.md5(img.resize((32, 32)).tobytes()).hexdigest()
+    return hashlib.md5(img.convert("RGB").resize((32, 32)).tobytes()).hexdigest()
 
 
 class Watcher(threading.Thread):

@@ -8,7 +8,7 @@ import customtkinter as ctk
 import pystray
 from PIL import ImageGrab
 
-from . import clipboard, config, history, theme
+from . import APP_VERSION, clipboard, config, history, monitors, theme
 from .hotkeys import HotkeyManager
 from .icon import tray_icon
 from .overlay import Overlay
@@ -59,7 +59,9 @@ class EclipseApp:
         self.history_lock = threading.Lock()
         self.last_region = None
         self.last_title = ""
+        self.pins = []
 
+        theme.register_fonts()
         ctk.set_appearance_mode("dark")
         self.root = ctk.CTk()
         theme.select_fonts(self.root)
@@ -71,12 +73,16 @@ class EclipseApp:
         self.tray = pystray.Icon(
             "eclipse",
             tray_icon(),
-            "Eclipse",
+            f"Eclipse {APP_VERSION}",
             menu=pystray.Menu(
                 pystray.MenuItem(
                     "Открыть", lambda *_: self.root.after(0, self.show_window), default=True
                 ),
                 pystray.MenuItem("Снять область", lambda *_: self.root.after(0, self.capture)),
+                pystray.MenuItem(
+                    "Снять монитор под курсором",
+                    lambda *_: self.root.after(0, self.capture_monitor),
+                ),
                 pystray.MenuItem(
                     "Мгновенное копирование",
                     lambda *_: self.root.after(0, self.capture_quick_copy),
@@ -93,6 +99,9 @@ class EclipseApp:
                     lambda *_: self.root.after(0, self.repeat_last),
                 ),
                 pystray.Menu.SEPARATOR,
+                pystray.MenuItem(
+                    "Вернуть клики закреплённым", lambda *_: self.root.after(0, self.restore_pins)
+                ),
                 pystray.MenuItem("Выход", self._quit),
             ),
         )
@@ -116,6 +125,7 @@ class EclipseApp:
             3: self.capture_delayed,
             4: self.capture_quick_copy,
             5: self.capture_quick_save,
+            6: self.capture_monitor,
         }
         self.root.after(0, actions.get(index, self.show_window))
 
@@ -128,6 +138,7 @@ class EclipseApp:
                 3: self.cfg["delay_hotkey"],
                 4: self.cfg["quick_copy_hotkey"],
                 5: self.cfg["quick_save_hotkey"],
+                6: self.cfg["monitor_hotkey"],
             }
         )
         for error in errors:
@@ -175,6 +186,51 @@ class EclipseApp:
         self.window.hide()
         self.root.after(delay, self.capture)
 
+    def capture_monitor(self):
+        if self.overlay.win:
+            return
+        was_visible = self.window.visible
+        self.window.hide()
+        self.root.after(320 if was_visible else 0, self._grab_monitor)
+
+    def _grab_monitor(self):
+        try:
+            image = monitors.capture_monitor_under_cursor()
+            clipboard.copy_image(image)
+            self.notify("Монитор под курсором скопирован")
+        except Exception as exc:
+            self.notify(f"Не удалось снять монитор: {exc}")
+
+    def edit_history(self, item):
+        meta = item.get("edit")
+        if not meta or self.overlay.win:
+            return
+        was_visible = self.window.visible
+        self.window.hide()
+        self.root.after(320 if was_visible else 0, lambda: self._show_edit(meta))
+
+    def _show_edit(self, meta):
+        if self.overlay.win:
+            return
+        self.last_title = active_window_title()
+        self.overlay.show(edit=meta)
+
+    def _pin(self, image, pos):
+        pin = PinWindow(self.root, image, pos, on_close=self._forget_pin)
+        self.pins.append(pin)
+        return pin
+
+    def _forget_pin(self, pin):
+        if pin in self.pins:
+            self.pins.remove(pin)
+
+    def restore_pins(self):
+        for pin in list(self.pins):
+            try:
+                pin.set_ghost(False)
+            except Exception:
+                pass
+
     def _remember_region(self, region):
         self.last_region = region
 
@@ -197,14 +253,23 @@ class EclipseApp:
             self.notify(f"Не удалось скопировать: {exc}")
 
     def on_action(self, action, image, pos=None):
+        meta = getattr(image, "_eclipse_meta", None)
         if action == "pick":
             clipboard.copy_text(image)
             self.notify(f"Цвет {image} скопирован")
         elif action == "pin":
-            PinWindow(self.root, image, pos)
+            self._pin(image, pos)
         elif action == "copy":
             try:
+                key = None
+                if meta is not None:
+                    key = clipboard._image_key(image.convert("RGB"))
+                    watcher = getattr(self, "watcher", None)
+                    if watcher is not None:
+                        watcher._last = ("image", key)
                 clipboard.copy_image(image)
+                if meta is not None:
+                    self._remember_entry(history.make_image_entry(image, meta=meta, key=key))
                 self.notify("Скриншот скопирован")
             except Exception as exc:
                 self.notify(f"Не удалось скопировать: {exc}")
@@ -225,7 +290,7 @@ class EclipseApp:
     def _save_path(self, fmt="PNG"):
         return save_path(self.cfg["save_dir"], self.last_title, fmt=fmt)
 
-    def _on_clipboard(self, entry):
+    def _remember_entry(self, entry):
         with self.history_lock:
             self.history.insert(0, entry)
             del self.history[history.LIMIT:]
@@ -236,9 +301,12 @@ class EclipseApp:
         if self.window.visible:
             self.root.after(0, self.window.refresh_history)
 
+    def _on_clipboard(self, entry):
+        self._remember_entry(entry)
+
     def notify(self, message):
         try:
-            self.tray.notify(message, "Eclipse")
+            self.tray.notify(message, f"Eclipse {APP_VERSION}")
         except Exception:
             pass
 

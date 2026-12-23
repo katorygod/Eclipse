@@ -1,25 +1,95 @@
 import copy
 import ctypes
 import math
+import os
+import tempfile
+import time
 import tkinter as tk
+from collections import Counter
 from ctypes import wintypes
+from functools import lru_cache
 
+import pyperclip
 from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageGrab, ImageTk
 
-from . import theme
+from . import config, dnd, theme
 
-TOOLS = (
-    ("select", "Выбор"),
-    ("arrow", "Стрелка"),
-    ("rect", "Рамка"),
-    ("brush", "Кисть"),
-    ("highlighter", "Маркер"),
-    ("text", "Текст"),
-    ("blur", "Блюр"),
-    ("spotlight", "Акцент"),
-    ("stamp", "Штамп"),
-    ("picker", "Пипетка"),
+TOOLS = config.PANEL_TOOLS
+TOOL_KEYS = {key for key, _label in TOOLS}
+
+PANEL_ICONS = {
+    "select": "↖",
+    "arrow": "↗",
+    "rect": "▭",
+    "brush": "✎",
+    "highlighter": "▰",
+    "text": "T",
+    "blur": "▦",
+    "gaussian": "◌",
+    "ellipse": "◯",
+    "lasso": "∿",
+    "spotlight": "◐",
+    "stamp": "①",
+    "sticker": "★",
+    "ruler": "↔",
+    "picker": "⊙",
+    "wrap": "▣",
+    "grain": "░",
+    "undo": "↶",
+    "trim": "✂",
+    "copy": "⧉",
+    "save": "⤓",
+    "pin": "⌖",
+    "dnd": "⇗",
+    "collapse": "−",
+}
+
+PANEL_HOTKEYS = {
+    "select": "V",
+    "wrap": "W",
+    "grain": "G",
+    "undo": "Ctrl+Z",
+    "copy": "Ctrl+C",
+    "save": "Ctrl+S",
+    "collapse": "H",
+}
+
+PANEL_BUTTON_LABELS = {
+    "wrap": "Обёртка (W)",
+    "grain": "Шум (G)",
+    "undo": "Отменить",
+    "trim": "Обрезка",
+    "copy": "Копировать",
+    "save": "Сохранить",
+    "pin": "Закрепить",
+    "dnd": "DnD",
+    "collapse": "−",
+}
+
+PANEL_ICON_FONT = ("Segoe UI Symbol", 11)
+
+STICKERS = (
+    ("check", "✓"),
+    ("cross", "✕"),
+    ("alert", "!"),
+    ("cursor", "↖"),
 )
+
+WRAP_GRADIENTS = (
+    ("Graphite", ((40, 40, 50), (30, 30, 40), (24, 24, 32), (12, 12, 16))),
+    ("Ocean", ((56, 189, 248), (37, 99, 235), (30, 64, 175), (15, 23, 42))),
+    ("Sunset", ((253, 186, 116), (244, 114, 182), (147, 51, 234), (49, 46, 129))),
+    ("Forest", ((134, 239, 172), (52, 211, 153), (5, 150, 105), (6, 78, 59))),
+    ("Amber", ((254, 240, 138), (251, 191, 36), (217, 119, 6), (120, 53, 15))),
+    ("Midnight", ((99, 102, 241), (67, 56, 202), (30, 27, 75), (2, 6, 23))),
+)
+
+WRAP_FRAMES = ("none", "mac", "win")
+WRAP_FRAME_LABELS = (("none", "Без рамки"), ("mac", "macOS"), ("win", "Windows 11"))
+MAG_PIXELS = 10
+MAG_CELL = 10
+MAG_SIZE = MAG_PIXELS * MAG_CELL
+MAG_BAR = 24
 
 THICKNESSES = (
     ("thin", "Тонкая"),
@@ -107,6 +177,36 @@ except Exception:
     _user32 = _dwmapi = None
 
 
+def _round_panel_region(panel, radius=24):
+    """Clip the borderless overlay panel to a rounded capsule on Windows."""
+    if _user32 is None:
+        return
+    try:
+        hwnd = _user32.GetAncestor(panel.winfo_id(), GA_ROOT) or panel.winfo_id()
+        rect = wintypes.RECT()
+        if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return
+        width, height = rect.right - rect.left, rect.bottom - rect.top
+        if width <= 0 or height <= 0:
+            return
+        try:
+            dpi = ctypes.windll.user32.GetDpiForWindow(hwnd) or 96
+        except Exception:
+            dpi = 96
+        r = max(2, min(int(radius * dpi / 96), height // 2))
+        gdi32 = ctypes.windll.gdi32
+        gdi32.CreateRoundRectRgn.argtypes = (ctypes.c_int,) * 6
+        gdi32.CreateRoundRectRgn.restype = ctypes.c_void_p
+        gdi32.DeleteObject.argtypes = (ctypes.c_void_p,)
+        _user32.SetWindowRgn.argtypes = (ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL)
+        _user32.SetWindowRgn.restype = ctypes.c_int
+        rgn = gdi32.CreateRoundRectRgn(0, 0, width + 1, height + 1, r * 2, r * 2)
+        if rgn and not _user32.SetWindowRgn(hwnd, rgn, True):
+            gdi32.DeleteObject(rgn)
+    except Exception:
+        pass
+
+
 def _window_bounds(hwnd):
     """Visible frame of a window (DWM extended bounds exclude Win11 shadows)."""
     rect = wintypes.RECT()
@@ -179,50 +279,92 @@ def window_at(x, y, skip_hwnd=0, own_pid=0):
     return None
 
 
-def wrap_image(image, padding=36, radius=16):
-    """Screenshot on a dark gradient card with rounded corners and soft shadow."""
-    img = image.convert("RGB")
-    w, h = img.size
-    width, height = w + padding * 2, h + padding * 2
+def wrap_image(image, padding=36, radius=16, gradient=0, frame="none"):
+    """Screenshot on a gradient card with rounded corners, shadow and optional window chrome."""
+    src = image.convert("RGBA")
+    w, h = src.size
+    try:
+        idx = int(gradient)
+    except (TypeError, ValueError):
+        idx = 0
+    c00, c10, c01, c11 = WRAP_GRADIENTS[idx % len(WRAP_GRADIENTS)][1]
+    frame = frame if frame in ("mac", "win") else "none"
+    bar = 30 if frame == "mac" else 34 if frame == "win" else 0
+    width, height = w + padding * 2, h + padding * 2 + bar
     corners = Image.new("RGB", (2, 2))
-    corners.putpixel((0, 0), (40, 40, 50))
-    corners.putpixel((1, 0), (30, 30, 40))
-    corners.putpixel((0, 1), (24, 24, 32))
-    corners.putpixel((1, 1), (12, 12, 16))
+    corners.putpixel((0, 0), c00)
+    corners.putpixel((1, 0), c10)
+    corners.putpixel((0, 1), c01)
+    corners.putpixel((1, 1), c11)
     out = corners.resize((width, height), Image.BICUBIC).convert("RGBA")
 
+    box = (padding, padding, padding + w - 1, padding + h + bar - 1)
     shadow_alpha = Image.new("L", (width, height), 0)
-    ImageDraw.Draw(shadow_alpha).rounded_rectangle(
-        (padding, padding, padding + w - 1, padding + h - 1), radius, fill=190
-    )
+    ImageDraw.Draw(shadow_alpha).rounded_rectangle(box, radius, fill=190)
     shadow_alpha = shadow_alpha.filter(ImageFilter.GaussianBlur(14))
     shadow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     shadow.putalpha(shadow_alpha)
     out.alpha_composite(shadow, (0, 8))
 
-    mask = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), radius, fill=255)
-    fg = img.convert("RGBA")
-    fg.putalpha(mask)
-    out.alpha_composite(fg, (padding, padding))
-    ImageDraw.Draw(out).rounded_rectangle(
-        (padding, padding, padding + w - 1, padding + h - 1),
-        radius,
-        outline=(255, 255, 255, 36),
-        width=1,
-    )
+    if bar:
+        chrome = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        ImageDraw.Draw(chrome).rounded_rectangle(box, radius, fill=(28, 28, 32, 255))
+        out.alpha_composite(chrome)
+        d = ImageDraw.Draw(out)
+        if frame == "mac":
+            cy = padding + bar / 2
+            for i, color in enumerate(((255, 95, 87), (254, 188, 46), (40, 200, 64))):
+                cx = padding + 16 + i * 16
+                d.ellipse((cx - 5, cy - 5, cx + 5, cy + 5), fill=color)
+        else:
+            cy = padding + bar / 2
+            glyph = (225, 225, 230)
+            close_x = padding + w - 22
+            min_x = close_x - 46
+            max_x = close_x - 24
+            d.line((min_x - 5, cy, min_x + 5, cy), fill=glyph, width=2)
+            d.rectangle((max_x - 4, cy - 4, max_x + 4, cy + 4), outline=glyph, width=1)
+            d.line((close_x - 4, cy - 4, close_x + 4, cy + 4), fill=glyph, width=2)
+            d.line((close_x - 4, cy + 4, close_x + 4, cy - 4), fill=glyph, width=2)
+        mask = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, -bar, w - 1, h - 1), radius, fill=255)
+        fg = src.copy()
+        fg.putalpha(ImageChops.multiply(mask, src.getchannel("A")))
+        out.alpha_composite(fg, (padding, padding + bar))
+    else:
+        mask = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), radius, fill=255)
+        fg = src.copy()
+        fg.putalpha(ImageChops.multiply(mask, src.getchannel("A")))
+        out.alpha_composite(fg, (padding, padding))
+    ImageDraw.Draw(out).rounded_rectangle(box, radius, outline=(255, 255, 255, 36), width=1)
     return out.convert("RGB")
+
+
+def spotlight_multi(image, boxes, opacity=0.6):
+    """Dim everything outside the union of several accent boxes at once."""
+    base = image.convert("RGBA")
+    l, t, r, b = 0, 0, base.width, base.height
+    layer = Image.new("RGBA", base.size, (0, 0, 0, int(255 * opacity)))
+    draw = ImageDraw.Draw(layer)
+    for box in boxes:
+        x1, y1, x2, y2 = _clamp_box(box, base.width, base.height)
+        x1, y1 = max(l, x1), max(t, y1)
+        x2, y2 = min(r, x2), min(b, y2)
+        if x2 - x1 >= 1 and y2 - y1 >= 1:
+            draw.rectangle((x1, y1, x2 - 1, y2 - 1), fill=(0, 0, 0, 0))
+    return Image.alpha_composite(base, layer).convert("RGB")
 
 
 def spotlight(image, box, opacity=0.6):
     """Dim everything outside box except the selected accent area."""
-    base = image.convert("RGBA")
-    l, t, r, b = box
-    l, t = max(0, l), max(0, t)
-    r, b = min(base.width, r), min(base.height, b)
-    layer = Image.new("RGBA", base.size, (0, 0, 0, int(255 * opacity)))
-    ImageDraw.Draw(layer).rectangle((l, t, r - 1, b - 1), fill=(0, 0, 0, 0))
-    return Image.alpha_composite(base, layer).convert("RGB")
+    return spotlight_multi(image, [box], opacity=opacity)
+
+
+def selection_outline_coords(box):
+    """Inset a 2px Tk rectangle so its stroke stays inside the cropped box."""
+    x1, y1, x2, y2 = box
+    return (x1 + 1, y1 + 1, x2 - 1, y2 - 1)
 
 
 def resize_box(box, direction, dx, dy, vw, vh, min_size=MIN_SELECTION):
@@ -252,6 +394,23 @@ def panel_position(anchor_x, box, pw, ph, vx, vy, vw, vh, gap=8, center=None):
     return x, y
 
 
+def compact_panel_position(box, pw, ph, vx, vy, vw, vh, gap=8, margin=8):
+    """Vertical capsule at the selection's right, or inside its right edge."""
+    x1, y1, x2, y2 = box
+    max_x = max(vx + margin, vx + vw - pw - margin)
+    right_x = vx + x2 + gap
+    if right_x <= vx + vw - margin - pw:
+        x = right_x
+    else:
+        x = vx + x2 - gap - pw
+    x = min(max(x, vx + margin), max_x)
+    max_y = max(vy + margin, vy + vh - ph - margin)
+    y = vy + (y1 + y2 - ph) // 2
+    y = min(max(y, vy + margin), max_y)
+    return x, y
+
+
+@lru_cache(maxsize=32)
 def _stamp_font(size):
     for name in ("SegUIVar.ttf", "segoeuib.ttf", "arialbd.ttf"):
         try:
@@ -261,6 +420,7 @@ def _stamp_font(size):
     return ImageFont.load_default()
 
 
+@lru_cache(maxsize=32)
 def _text_font(size):
     for name in ("SegUIVar.ttf", "segoeui.ttf", "arial.ttf"):
         try:
@@ -361,8 +521,183 @@ def arrow_head(x1, y1, x2, y2, length=14, spread=0.5):
 def pixelate(img, box, strength=12):
     region = img.crop(box)
     w, h = region.size
-    small = region.resize((max(1, w // strength), max(1, h // strength)), Image.BILINEAR)
+    small = region.resize(
+        (max(1, w // strength), max(1, h // strength)), Image.NEAREST
+    )
     return small.resize((w, h), Image.NEAREST)
+
+
+def blur_region(img, box, radius=12):
+    return img.crop(box).filter(ImageFilter.GaussianBlur(radius))
+
+
+def smart_trim_box(image, padding=16, tolerance=16):
+    """Crop box that trims a uniform edge background and keeps symmetric padding."""
+    img = image.convert("RGB")
+    w, h = img.size
+    if w < 2 or h < 2:
+        return (0, 0, w, h)
+    px = img.load()
+    border = []
+    for x in range(w):
+        border.append(px[x, 0])
+        border.append(px[x, h - 1])
+    for y in range(1, h - 1):
+        border.append(px[0, y])
+        border.append(px[w - 1, y])
+    bg = Counter(border).most_common(1)[0][0]
+    diff = ImageChops.difference(img, Image.new("RGB", (w, h), bg))
+    r, g, b = diff.split()
+    mask = ImageChops.lighter(ImageChops.lighter(r, g), b).point(
+        lambda v: 255 if v > tolerance else 0
+    )
+    bbox = mask.getbbox()
+    if not bbox:
+        return (0, 0, w, h)
+    left, top, right, bottom = bbox
+    return (
+        max(0, left - padding),
+        max(0, top - padding),
+        min(w, right + padding),
+        min(h, bottom + padding),
+    )
+
+
+def measure_extent(image, x, y, tolerance=32):
+    """Bounds of the contiguous similar-color element around (x, y), inclusive."""
+    img = image.convert("RGB")
+    w, h = img.size
+    x = min(max(int(x), 0), w - 1)
+    y = min(max(int(y), 0), h - 1)
+    target = img.getpixel((x, y))
+
+    def same(px):
+        return (
+            abs(px[0] - target[0]) <= tolerance
+            and abs(px[1] - target[1]) <= tolerance
+            and abs(px[2] - target[2]) <= tolerance
+        )
+
+    left = x
+    while left > 0 and same(img.getpixel((left - 1, y))):
+        left -= 1
+    right = x
+    while right < w - 1 and same(img.getpixel((right + 1, y))):
+        right += 1
+    top = y
+    while top > 0 and same(img.getpixel((x, top - 1))):
+        top -= 1
+    bottom = y
+    while bottom < h - 1 and same(img.getpixel((x, bottom + 1))):
+        bottom += 1
+    return left, top, right, bottom
+
+
+def image_hex(image, x, y):
+    w, h = image.size
+    px = image.getpixel(
+        (min(max(int(x), 0), w - 1), min(max(int(y), 0), h - 1))
+    )
+    return "#{:02X}{:02X}{:02X}".format(*px[:3])
+
+
+_MAG_OVERLAY = None
+
+
+def _magnifier_overlay():
+    global _MAG_OVERLAY
+    if _MAG_OVERLAY is not None:
+        return _MAG_OVERLAY
+    grid = Image.new("RGBA", (MAG_SIZE, MAG_SIZE), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(grid)
+    for k in range(1, MAG_PIXELS):
+        gd.line((k * MAG_CELL, 0, k * MAG_CELL, MAG_SIZE), fill=(255, 255, 255, 70))
+        gd.line((0, k * MAG_CELL, MAG_SIZE, k * MAG_CELL), fill=(255, 255, 255, 70))
+    center = MAG_SIZE // 2
+    gd.line((center + 1, 0, center + 1, MAG_SIZE), fill=(0, 0, 0, 200))
+    gd.line((0, center + 1, MAG_SIZE, center + 1), fill=(0, 0, 0, 200))
+    gd.line((center, 0, center, MAG_SIZE), fill=(255, 255, 255, 255))
+    gd.line((0, center, MAG_SIZE, center), fill=(255, 255, 255, 255))
+    _MAG_OVERLAY = grid
+    return grid
+
+
+def magnifier_image(source, cx, cy, copied=False):
+    """10x10 px pixel zoom with grid, crosshair and HEX readout."""
+    img = source if source.mode == "RGB" else source.convert("RGB")
+    w, h = img.size
+    cx = min(max(int(cx), 0), w - 1)
+    cy = min(max(int(cy), 0), h - 1)
+    half = MAG_PIXELS // 2
+    zoom = Image.new("RGB", (MAG_PIXELS, MAG_PIXELS))
+    for j in range(MAG_PIXELS):
+        for i in range(MAG_PIXELS):
+            px = min(max(cx - half + i, 0), w - 1)
+            py = min(max(cy - half + j, 0), h - 1)
+            zoom.putpixel((i, j), img.getpixel((px, py))[:3])
+    zoom = zoom.resize((MAG_SIZE, MAG_SIZE), Image.NEAREST).convert("RGBA")
+    zoom = Image.alpha_composite(zoom, _magnifier_overlay())
+
+    color = image_hex(img, cx, cy)
+    canvas = Image.new("RGB", (MAG_SIZE, MAG_SIZE + MAG_BAR), (10, 10, 10))
+    canvas.paste(zoom.convert("RGB"), (0, 0))
+    d = ImageDraw.Draw(canvas)
+    rgb = tuple(int(color[i : i + 2], 16) for i in (1, 3, 5))
+    d.rectangle((6, MAG_SIZE + 6, 17, MAG_SIZE + 17), fill=rgb, outline=(255, 255, 255))
+    label = f"{color} OK" if copied else color
+    d.text((24, MAG_SIZE + 5), label, fill=(255, 255, 255), font=_text_font(11))
+    d.rectangle((0, 0, MAG_SIZE - 1, MAG_SIZE + MAG_BAR - 1), outline=(60, 60, 64))
+    return canvas
+
+
+def draw_sticker(image, obj):
+    """Draw a minimal vector sticker (check/cross/alert/cursor) with supersampling."""
+    size = max(12, int(obj.get("size", 48)))
+    icon = obj.get("icon", "check")
+    color = obj.get("color", theme.ACCENT)
+    x, y = obj.get("center", (0, 0))
+    scale = 4
+    s = size * scale
+    layer = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+
+    def p(u, v):
+        return (u * s, v * s)
+
+    def stroke(points, width=0.16):
+        w = max(2, int(round(s * width)))
+        coords = [(int(round(px)), int(round(py))) for px, py in points]
+        d.line(coords, fill=color, width=w, joint="curve")
+        r = w / 2
+        for px, py in coords:
+            d.ellipse((px - r, py - r, px + r, py + r), fill=color)
+
+    if icon == "check":
+        stroke([p(0.18, 0.52), p(0.40, 0.74), p(0.84, 0.26)], 0.16)
+    elif icon == "cross":
+        stroke([p(0.22, 0.22), p(0.78, 0.78)], 0.16)
+        stroke([p(0.78, 0.22), p(0.22, 0.78)], 0.16)
+    elif icon == "alert":
+        stroke([p(0.5, 0.15), p(0.5, 0.58)], 0.17)
+        r = s * 0.10
+        cx, cy = p(0.5, 0.85)
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=color)
+    elif icon == "cursor":
+        d.polygon(
+            [
+                p(0.16, 0.08),
+                p(0.16, 0.80),
+                p(0.36, 0.62),
+                p(0.52, 0.92),
+                p(0.66, 0.85),
+                p(0.50, 0.56),
+                p(0.80, 0.54),
+            ],
+            fill=color,
+        )
+    layer = layer.resize((size, size), Image.LANCZOS)
+    image.paste(layer, (int(round(x - size / 2)), int(round(y - size / 2))), layer)
+    return image
 
 
 def _clamp_box(box, width, height):
@@ -401,7 +736,7 @@ def object_bbox(obj):
             max(x1, x2) + margin,
             max(y1, y2) + margin,
         )
-    if kind in ("rect", "blur", "spotlight"):
+    if kind in ("rect", "blur", "gaussian", "spotlight", "cutout_ellipse"):
         x1, y1, x2, y2 = obj["box"]
         margin = max(2, int(obj.get("width", 3)))
         return (
@@ -410,7 +745,7 @@ def object_bbox(obj):
             max(x1, x2) + margin,
             max(y1, y2) + margin,
         )
-    if kind in ("brush", "highlighter"):
+    if kind in ("brush", "highlighter", "cutout_lasso"):
         points = obj.get("points") or [(0, 0)]
         margin = max(2, int(obj.get("width", 3)) // 2 + 1)
         xs = [p[0] for p in points]
@@ -424,6 +759,10 @@ def object_bbox(obj):
         x, y = obj.get("center", (0, 0))
         radius = max(8, int(obj.get("radius", 16)))
         return (x - radius, y - radius, x + radius, y + radius)
+    if kind == "sticker":
+        x, y = obj.get("center", (0, 0))
+        half = max(8, int(obj.get("size", 48))) / 2
+        return (x - half, y - half, x + half, y + half)
     return (0, 0, 0, 0)
 
 
@@ -433,15 +772,15 @@ def move_object(obj, dx, dy):
     if kind == "arrow":
         obj["start"] = (obj["start"][0] + dx, obj["start"][1] + dy)
         obj["end"] = (obj["end"][0] + dx, obj["end"][1] + dy)
-    elif kind in ("rect", "blur", "spotlight"):
+    elif kind in ("rect", "blur", "gaussian", "spotlight", "cutout_ellipse"):
         x1, y1, x2, y2 = obj["box"]
         obj["box"] = (x1 + dx, y1 + dy, x2 + dx, y2 + dy)
-    elif kind in ("brush", "highlighter"):
+    elif kind in ("brush", "highlighter", "cutout_lasso"):
         obj["points"] = [(x + dx, y + dy) for x, y in obj.get("points", [])]
     elif kind == "text":
         x, y = obj.get("pos", (0, 0))
         obj["pos"] = (x + dx, y + dy)
-    elif kind == "stamp":
+    elif kind in ("stamp", "sticker"):
         x, y = obj.get("center", (0, 0))
         obj["center"] = (x + dx, y + dy)
     return obj
@@ -458,12 +797,12 @@ def scale_object(obj, anchor, sx, sy):
     if kind == "arrow":
         obj["start"] = point(*obj["start"])
         obj["end"] = point(*obj["end"])
-    elif kind in ("rect", "blur", "spotlight"):
+    elif kind in ("rect", "blur", "gaussian", "spotlight", "cutout_ellipse"):
         x1, y1, x2, y2 = obj["box"]
         nx1, ny1 = point(x1, y1)
         nx2, ny2 = point(x2, y2)
         obj["box"] = (nx1, ny1, nx2, ny2)
-    elif kind in ("brush", "highlighter"):
+    elif kind in ("brush", "highlighter", "cutout_lasso"):
         obj["points"] = [point(x, y) for x, y in obj.get("points", [])]
     elif kind == "text":
         obj["pos"] = point(*obj.get("pos", (0, 0)))
@@ -475,6 +814,10 @@ def scale_object(obj, anchor, sx, sy):
         obj["center"] = point(*obj.get("center", (0, 0)))
         factor = min(sx, sy)
         obj["radius"] = max(8, min(96, int(round(obj.get("radius", 16) * factor))))
+    elif kind == "sticker":
+        obj["center"] = point(*obj.get("center", (0, 0)))
+        factor = (sx + sy) / 2
+        obj["size"] = max(12, min(256, int(round(obj.get("size", 48) * factor))))
     return obj
 
 
@@ -513,6 +856,14 @@ def render_objects(base, objects):
     """Draw every vector object over a copy of the base screenshot."""
     img = base.convert("RGB").copy()
     width, height = img.size
+    spot_boxes = []
+    for obj in objects:
+        if obj.get("kind") == "spotlight":
+            box = _clamp_box(obj["box"], width, height)
+            if box[2] - box[0] >= 2 and box[3] - box[1] >= 2:
+                spot_boxes.append(box)
+    spot_applied = False
+    cutouts = []
     for obj in objects:
         kind = obj.get("kind")
         if kind == "arrow":
@@ -553,15 +904,81 @@ def render_objects(base, objects):
                 radius=max(8, int(obj.get("radius", 16))),
                 color=obj.get("color"),
             )
+        elif kind == "sticker":
+            img = draw_sticker(img, obj)
         elif kind == "blur":
             box = _clamp_box(obj["box"], width, height)
             if box[2] - box[0] >= 2 and box[3] - box[1] >= 2:
                 img.paste(pixelate(img, box), (box[0], box[1]))
-        elif kind == "spotlight":
+        elif kind == "gaussian":
             box = _clamp_box(obj["box"], width, height)
             if box[2] - box[0] >= 2 and box[3] - box[1] >= 2:
-                img = spotlight(img, box)
+                img.paste(blur_region(img, box), (box[0], box[1]))
+        elif kind == "spotlight":
+            if not spot_applied and spot_boxes:
+                img = spotlight_multi(img, spot_boxes)
+                spot_applied = True
+        elif kind in ("cutout_ellipse", "cutout_lasso"):
+            cutouts.append(obj)
+    if cutouts:
+        mask = Image.new("L", (width, height), 0)
+        md = ImageDraw.Draw(mask)
+        for obj in cutouts:
+            if obj["kind"] == "cutout_ellipse":
+                box = _clamp_box(obj["box"], width, height)
+                if box[2] > box[0] and box[3] > box[1]:
+                    md.ellipse((box[0], box[1], box[2] - 1, box[3] - 1), fill=255)
+            else:
+                pts = [
+                    (int(round(x)), int(round(y)))
+                    for x, y in obj.get("points", [])
+                ]
+                if len(pts) >= 3:
+                    md.polygon(pts, fill=255)
+        rgba = img.convert("RGBA")
+        rgba.putalpha(mask)
+        img = rgba
     return img
+
+
+CHECKER_CELL = 8
+CHECKER_DARK = "#181B20"
+CHECKER_LIGHT = "#232730"
+
+
+def _has_alpha(image):
+    return image.mode in ("RGBA", "LA") or (
+        image.mode == "P" and "transparency" in image.info
+    )
+
+
+def checkerboard_preview(image, cell=CHECKER_CELL):
+    """Composite RGBA work onto a dark checkerboard so cutout transparency is visible."""
+    if not _has_alpha(image):
+        return image
+    rgba = image.convert("RGBA")
+    w, h = rgba.size
+    tile = Image.new("RGB", (cell * 2, cell * 2), CHECKER_DARK)
+    td = ImageDraw.Draw(tile)
+    td.rectangle((0, 0, cell - 1, cell - 1), fill=CHECKER_LIGHT)
+    td.rectangle((cell, cell, cell * 2 - 1, cell * 2 - 1), fill=CHECKER_LIGHT)
+    board = Image.new("RGB", (w, h), CHECKER_DARK)
+    for y in range(0, h, cell * 2):
+        for x in range(0, w, cell * 2):
+            board.paste(tile, (x, y))
+    board.paste(rgba, (0, 0), rgba.getchannel("A"))
+    return board
+
+
+def crop_to_content(image):
+    """Trim a cutout RGBA snapshot to its alpha bounding box, keeping alpha=0 outside."""
+    if not _has_alpha(image):
+        return image
+    rgba = image.convert("RGBA")
+    bbox = rgba.getchannel("A").getbbox()
+    if bbox and bbox != (0, 0, rgba.width, rgba.height):
+        return rgba.crop(bbox)
+    return rgba
 
 
 def add_grain(image, strength):
@@ -570,12 +987,20 @@ def add_grain(image, strength):
         strength = max(0, min(100, int(strength)))
     except (TypeError, ValueError):
         strength = 0
-    result = image.convert("RGB").copy()
     if strength <= 0:
-        return result
+        return image.copy()
+    has_alpha = image.mode in ("RGBA", "LA") or (
+        image.mode == "P" and "transparency" in image.info
+    )
+    result = image.convert("RGB")
     noise = Image.effect_noise(result.size, max(1, strength)).convert("L")
     grain = Image.merge("RGB", (noise, noise, noise))
-    return ImageChops.add(result, grain, scale=1.0, offset=-128)
+    noisy = ImageChops.add(result, grain, scale=1.0, offset=-128)
+    if has_alpha:
+        rgba = noisy.convert("RGBA")
+        rgba.putalpha(image.convert("RGBA").getchannel("A"))
+        return rgba
+    return noisy
 
 
 class Overlay:
@@ -595,6 +1020,16 @@ class Overlay:
         self.drawing = None
         self.undo_stack = []
         self.tool_buttons = {}
+        self.panel_buttons = {}
+        self.panel_style = "expanded"
+        self.panel_items = config.active_panel_items({})
+        self.panel_layout = config.active_panel_rows({})
+        self.panel_main_bar = None
+        self.panel_rows = []
+        self.panel_copy_button = None
+        self.tooltip = None
+        self.tooltip_label = None
+        self.tooltip_text = None
         self.photo = None
         self.work_item = None
         self.pick_bg = self.pick_swatch = self.pick_text = None
@@ -636,6 +1071,23 @@ class Overlay:
         self.grain = False
         self.grain_strength = 9
         self.grain_button = None
+        self.wrap_preset = 0
+        self.wrap_frame = "none"
+        self.sticker = "check"
+        self.magnifier_photo = None
+        self.magnifier_item = None
+        self.magnifier_hex = None
+        self.magnifier_args = None
+        self._magnifier_key = None
+        self._hover_key = None
+        self.photo_size = None
+        self.ruler_items = []
+        self.wrap_row = None
+        self.wrap_preset_buttons = {}
+        self.frame_button = None
+        self.frame_buttons = {}
+        self.wrap_preset_label = None
+        self.sticker_buttons = {}
 
     def apply_config(self, cfg):
         self.wrap_default = bool(cfg.get("wrap_default", False))
@@ -651,29 +1103,44 @@ class Overlay:
             self.grain_strength = max(0, min(100, int(cfg.get("grain_strength", 9))))
         except (TypeError, ValueError):
             self.grain_strength = 9
+        try:
+            self.wrap_preset = max(
+                0, min(len(WRAP_GRADIENTS) - 1, int(cfg.get("wrap_preset", 0)))
+            )
+        except (TypeError, ValueError):
+            self.wrap_preset = 0
+        frame = cfg.get("wrap_frame", "none")
+        self.wrap_frame = frame if frame in WRAP_FRAMES else "none"
         color = cfg.get("accent_color", theme.ACCENT)
         if isinstance(color, str) and len(color) == 7 and color.startswith("#"):
             self.default_color = color
         else:
             self.default_color = theme.ACCENT
+        self.panel_style = config.panel_style(cfg)
+        self.panel_items = config.active_panel_items(cfg)
+        self.panel_layout = config.active_panel_rows(cfg)
         if self.win:
             self.wrap = self.wrap_default
             self.color = self.default_color
 
     # --- lifecycle -----------------------------------------------------
 
-    def show(self, action=None):
+    def show(self, action=None, edit=None):
         if self.win:
             return
         self.vx, self.vy, self.vw, self.vh = virtual_screen()
-        self.shot = ImageGrab.grab(bbox=(0, 0, self.vw, self.vh), all_screens=True)
+        self.shot = ImageGrab.grab(
+            bbox=(self.vx, self.vy, self.vx + self.vw, self.vy + self.vh),
+            all_screens=True,
+        )
         self.dim = ImageTk.PhotoImage(ImageEnhance.Brightness(self.shot).enhance(0.45))
 
         win = tk.Toplevel(self.master)
         self.win = win
         win.overrideredirect(True)
         win.attributes("-topmost", True)
-        win.geometry(f"{self.vw}x{self.vh}{self.vx:+d}{self.vy:+d}")
+        # "+-1920+0" is Tk's absolute negative virtual-screen coordinate form.
+        win.geometry(f"{self.vw}x{self.vh}+{self.vx}+{self.vy}")
         win.configure(bg="black")
 
         canvas = tk.Canvas(win, bg="black", highlightthickness=0, cursor="crosshair")
@@ -712,6 +1179,13 @@ class Overlay:
         self.drawing = None
         self.undo_stack = []
         self.tool_buttons = {}
+        self.panel_buttons = {}
+        self.panel_main_bar = None
+        self.panel_rows = []
+        self.panel_copy_button = None
+        self.tooltip = None
+        self.tooltip_label = None
+        self.tooltip_text = None
         self.photo = None
         self.work_item = None
         self.rect = None
@@ -741,6 +1215,20 @@ class Overlay:
         self.obj_handles = {}
         self.grain = False
         self.grain_button = None
+        self.magnifier_photo = None
+        self.magnifier_item = None
+        self.magnifier_hex = None
+        self.magnifier_args = None
+        self._magnifier_key = None
+        self._hover_key = None
+        self.photo_size = None
+        self.ruler_items = []
+        self.wrap_row = None
+        self.wrap_preset_buttons = {}
+        self.frame_button = None
+        self.frame_buttons = {}
+        self.wrap_preset_label = None
+        self.sticker_buttons = {}
         self.panel_frame = None
         self.panel_body = None
         self.panel_pill = None
@@ -757,10 +1245,82 @@ class Overlay:
         except Exception:
             self.overlay_hwnd = 0
         win.focus_force()
+        if edit is not None:
+            self._start_edit(edit)
+
+    def _start_edit(self, edit):
+        base = edit.get("base")
+        if base is None:
+            return
+        base = base.copy()
+        self.wrap = bool(edit.get("wrap", self.wrap_default))
+        try:
+            self.wrap_padding = max(0, min(200, int(edit.get("wrap_padding", self.wrap_padding))))
+            self.wrap_radius = max(0, min(100, int(edit.get("wrap_radius", self.wrap_radius))))
+            self.wrap_preset = max(
+                0,
+                min(
+                    len(WRAP_GRADIENTS) - 1,
+                    int(edit.get("wrap_preset", self.wrap_preset)),
+                ),
+            )
+            self.grain_strength = max(
+                0, min(100, int(edit.get("grain_strength", self.grain_strength)))
+            )
+        except (TypeError, ValueError):
+            pass
+        frame = edit.get("wrap_frame", self.wrap_frame)
+        self.wrap_frame = frame if frame in WRAP_FRAMES else self.wrap_frame
+        self.grain = bool(edit.get("grain", False))
+        w, h = base.size
+        region = edit.get("region")
+        if region and len(region) == 4:
+            x = int(region[0]) - self.vx
+            y = int(region[1]) - self.vy
+        else:
+            x = (self.vw - w) // 2
+            y = (self.vh - h) // 2
+        x = max(0, min(x, max(0, self.vw - w)))
+        y = max(0, min(y, max(0, self.vh - h)))
+        box = (x, y, x + w, y + h)
+        self._complete_selection(box, (x + w, y + h))
+        self.base = base
+        self.objects = copy.deepcopy(edit.get("objects") or [])
+        self.stamp_count = max(
+            [int(o.get("number", 0)) for o in self.objects if o.get("kind") == "stamp"]
+            or [0]
+        )
+        self.undo_stack = []
+        self.work = render_objects(self.base, self.objects)
+        self._render()
+
+    def _edit_meta(self):
+        if self.base is None or self.box is None:
+            return None
+        return {
+            "base": self.base.copy(),
+            "objects": copy.deepcopy(self.objects),
+            "wrap": bool(self.wrap),
+            "wrap_padding": self.wrap_padding,
+            "wrap_radius": self.wrap_radius,
+            "wrap_preset": self.wrap_preset,
+            "wrap_frame": self.wrap_frame,
+            "grain": bool(self.grain),
+            "grain_strength": self.grain_strength,
+            "region": [
+                self.vx + self.box[0],
+                self.vy + self.box[1],
+                self.vx + self.box[2],
+                self.vy + self.box[3],
+            ],
+        }
 
     def close(self):
         if not self.win:
             return
+        self._cancel_resize_job()
+        self.resizing = None
+        self._hide_tooltip()
         self.master.unbind_all("<Escape>")
         self.master.unbind_all("<Control-KeyPress>")
         self.master.unbind_all("<Delete>")
@@ -783,6 +1343,13 @@ class Overlay:
         self.drawing = None
         self.undo_stack = []
         self.tool_buttons = {}
+        self.panel_buttons = {}
+        self.panel_main_bar = None
+        self.panel_rows = []
+        self.panel_copy_button = None
+        self.tooltip = None
+        self.tooltip_label = None
+        self.tooltip_text = None
         self.photo = None
         self.work_item = None
         self.pick_bg = self.pick_swatch = self.pick_text = None
@@ -809,6 +1376,20 @@ class Overlay:
         self.obj_handles = {}
         self.grain = False
         self.grain_button = None
+        self.magnifier_photo = None
+        self.magnifier_item = None
+        self.magnifier_hex = None
+        self.magnifier_args = None
+        self._magnifier_key = None
+        self._hover_key = None
+        self.photo_size = None
+        self.ruler_items = []
+        self.wrap_row = None
+        self.wrap_preset_buttons = {}
+        self.frame_button = None
+        self.frame_buttons = {}
+        self.wrap_preset_label = None
+        self.sticker_buttons = {}
         self.panel_frame = None
         self.panel_body = None
         self.panel_pill = None
@@ -827,6 +1408,14 @@ class Overlay:
             self._raise_panel()
             if self.win is not None:
                 self.win.after_idle(self._raise_panel)
+            if (
+                self.work is not None
+                and not self.text_edit
+                and self._inside(event.x, event.y)
+                and getattr(event, "state", 0) & (0x0008 | 0x20000)
+            ):
+                self._start_dnd()
+                return
             if self.tool is None and not self.text_edit:
                 if self._object_handle_at(event.x, event.y):
                     self._begin_object_drag(event.x, event.y)
@@ -840,16 +1429,20 @@ class Overlay:
                     return
             if self.tool == "picker":
                 self._pick(event.x, event.y)
+            elif self.tool == "ruler" and self._inside(event.x, event.y):
+                self._show_ruler(event.x, event.y)
             elif self.tool == "select" and self._inside(event.x, event.y):
                 self._begin_object_drag(event.x, event.y)
             elif self.tool == "stamp" and self._inside(event.x, event.y):
                 self._place_stamp(event.x, event.y)
+            elif self.tool == "sticker" and self._inside(event.x, event.y):
+                self._place_sticker(event.x, event.y)
             elif self.tool == "text" and self._inside(event.x, event.y):
                 self._begin_text_drag(event.x, event.y)
             elif self.tool and self._inside(event.x, event.y):
                 sx, sy = self._rel(event.x, event.y)
                 self.drawing = {"start": (sx, sy), "end": (sx, sy), "items": []}
-                if self.tool in ("brush", "highlighter"):
+                if self.tool in ("brush", "highlighter", "lasso"):
                     self.drawing["points"] = [(sx, sy)]
                 self._draw_temp()
             elif not self._inside(event.x, event.y):
@@ -882,7 +1475,7 @@ class Overlay:
         if self.drawing:
             end = self._stroke_end(event)
             self.drawing["end"] = end
-            if self.tool in ("brush", "highlighter") and end != self.drawing["points"][-1]:
+            if self.tool in ("brush", "highlighter", "lasso") and end != self.drawing["points"][-1]:
                 self.drawing["points"].append(end)
             self._draw_temp()
             return
@@ -895,6 +1488,7 @@ class Overlay:
         self.canvas.itemconfigure(
             self.size_label, text=f"{abs(event.x - x1)} × {abs(event.y - y1)}"
         )
+        self._show_magnifier(self.shot, event.x, event.y)
 
     def _up(self, event):
         if self.panel is not None:
@@ -906,6 +1500,8 @@ class Overlay:
             self._update_cursor(event.x, event.y)
             return
         if self.resizing:
+            self._cancel_resize_job()
+            self._flush_resize()
             self.resizing = None
             self.undo_stack = []
             self._update_cursor(event.x, event.y)
@@ -927,7 +1523,7 @@ class Overlay:
         if self.drawing:
             end = self._stroke_end(event)
             self.drawing["end"] = end
-            if self.tool in ("brush", "highlighter") and end != self.drawing["points"][-1]:
+            if self.tool in ("brush", "highlighter", "lasso") and end != self.drawing["points"][-1]:
                 self.drawing["points"].append(end)
             self._apply_drawing()
             return
@@ -941,6 +1537,8 @@ class Overlay:
             self._clear_selection_items()
             if box:
                 self._complete_selection(box, (event.x, event.y))
+            else:
+                self._hide_magnifier()
             return
         self.press_box = None
         self._complete_selection(
@@ -955,12 +1553,17 @@ class Overlay:
     def _update_hover(self, x, y):
         if self.panel is not None or self.start:
             return
+        key = (x, y)
+        if key == self._hover_key:
+            return
+        self._hover_key = key
         try:
             self.overlay_hwnd = (
                 _user32.GetAncestor(self.win.winfo_id(), GA_ROOT) or self.win.winfo_id()
             )
         except Exception:
             pass
+        self._show_magnifier(self.shot, x, y)
         screen_x, screen_y = self.vx + x, self.vy + y
         found = window_at(
             screen_x,
@@ -1033,9 +1636,10 @@ class Overlay:
         ax, ay = anchor if anchor else ((x1 + x2) / 2, y2)
         self.panel_anchor = (self.vx + ax, self.vy + ay)
         self._clear_preview()
+        self._hide_magnifier()
         self.hover_box = self.press_box = None
         self.box = box
-        self.base = self.shot.crop(box).copy()
+        self.base = self.shot.crop(box)
         self.objects = []
         self.selected = None
         self.obj_drag = None
@@ -1043,6 +1647,7 @@ class Overlay:
         self.undo_stack = []
         self.stamp_count = 0
         self.tool = None
+        self._hover_key = None
         for item in (self.rect, self.size_label):
             if item:
                 self.canvas.delete(item)
@@ -1056,9 +1661,11 @@ class Overlay:
             self.quick_action = None
             self._act(action)
             return
-        self.photo = ImageTk.PhotoImage(self.work)
+        self._set_work_photo(self.work)
         self.work_item = self.canvas.create_image(x1, y1, anchor="nw", image=self.photo)
-        self.outline = self.canvas.create_rectangle(x1, y1, x2, y2, outline=theme.ACCENT, width=2)
+        self.outline = self.canvas.create_rectangle(
+            *selection_outline_coords(box), outline=theme.ACCENT, width=2
+        )
         self._draw_handles()
         self.canvas.itemconfigure(
             self.hint,
@@ -1145,6 +1752,9 @@ class Overlay:
             "dir": direction,
             "origin": (x, y),
             "box": self.box,
+            "rendered_box": self.box,
+            "last": 0.0,
+            "job": None,
             "work": self.work,
         }
         self._set_canvas_cursor(RESIZE_CURSORS.get(direction, "arrow"))
@@ -1159,18 +1769,47 @@ class Overlay:
         if new == self.box:
             return
         self.box = new
-        nx1, ny1, nx2, ny2 = new
-        ox1, oy1, ox2, oy2 = old
-        dx, dy = ox1 - nx1, oy1 - ny1
-        self.base = self.shot.crop(new).copy()
+        self.canvas.coords(self.outline, *selection_outline_coords(new))
+        self._update_handles()
+        now = time.perf_counter()
+        if now - r["last"] >= 0.033:
+            self._apply_resize_preview()
+        elif r["job"] is None and self.win is not None:
+            # Throttle expensive crop/Tk image updates; the outline still tracks every event.
+            try:
+                r["job"] = self.win.after(33, self._flush_resize)
+            except Exception:
+                self._apply_resize_preview()
+
+    def _flush_resize(self):
+        r = self.resizing
+        if not r:
+            return
+        r["job"] = None
+        if self.box != r["rendered_box"]:
+            self._apply_resize_preview()
+
+    def _apply_resize_preview(self):
+        r = self.resizing
+        if not r:
+            return
+        new = self.box
+        prev = r["rendered_box"]
+        if new == prev:
+            return
+        dx, dy = prev[0] - new[0], prev[1] - new[1]
+        self.base = self.shot.crop(new)
         for obj in self.objects:
             move_object(obj, dx, dy)
-        self.work = render_objects(self.base, self.objects)
-        self.photo = ImageTk.PhotoImage(self.work)
+        self.work = (
+            render_objects(self.base, self.objects) if self.objects else self.base.copy()
+        )
+        self._set_work_photo(self.work)
         self.canvas.itemconfigure(self.work_item, image=self.photo)
-        self.canvas.coords(self.work_item, nx1, ny1)
-        self.canvas.coords(self.outline, nx1, ny1, nx2, ny2)
-        self._update_handles()
+        self.canvas.coords(self.work_item, new[0], new[1])
+        r["rendered_box"] = new
+        r["last"] = time.perf_counter()
+        nx1, ny1, nx2, ny2 = new
         if self.panel_size_label is not None:
             self.panel_size_label.configure(text=f"{nx2 - nx1} × {ny2 - ny1}")
         if self.on_region:
@@ -1178,6 +1817,15 @@ class Overlay:
                 (self.vx + nx1, self.vy + ny1, self.vx + nx2, self.vy + ny2)
             )
         self._place_panel()
+
+    def _cancel_resize_job(self):
+        r = self.resizing
+        if r and r.get("job") is not None and self.win is not None:
+            try:
+                self.win.after_cancel(r["job"])
+            except Exception:
+                pass
+            r["job"] = None
 
     def _set_canvas_cursor(self, cursor):
         try:
@@ -1604,13 +2252,33 @@ class Overlay:
                         stipple=stipple,
                     )
                 )
-        elif self.tool == "blur":
+        elif self.tool in ("blur", "gaussian"):
+            fill = theme.MUTED if self.tool == "blur" else "#FFFFFF"
+            stipple = "gray50" if self.tool == "blur" else "gray12"
             items.append(
                 self.canvas.create_rectangle(
                     bx + x1, by + y1, bx + x2, by + y2,
-                    outline=theme.ACCENT, width=2, dash=(4, 3), fill=theme.MUTED, stipple="gray50",
+                    outline=theme.ACCENT, width=2, dash=(4, 3), fill=fill, stipple=stipple,
                 )
             )
+        elif self.tool == "ellipse":
+            items.append(
+                self.canvas.create_oval(
+                    bx + x1, by + y1, bx + x2, by + y2,
+                    outline=self.color, width=self._shape_width(), dash=(4, 3),
+                )
+            )
+        elif self.tool == "lasso":
+            points = d.get("points", [])
+            if len(points) >= 2:
+                coords = [c for px, py in points for c in (bx + px, by + py)]
+                if len(points) >= 3:
+                    coords += [bx + points[0][0], by + points[0][1]]
+                items.append(
+                    self.canvas.create_line(
+                        *coords, fill=self.color, width=self._shape_width(), dash=(4, 3)
+                    )
+                )
         elif self.tool == "spotlight":
             left, top = min(x1, x2), min(y1, y2)
             right, bottom = max(x1, x2), max(y1, y2)
@@ -1671,15 +2339,43 @@ class Overlay:
                 "color": self.color,
                 "width": width,
             }
-        elif self.tool in ("blur", "spotlight"):
+        elif self.tool in ("blur", "gaussian", "spotlight"):
             left, top = min(x1, x2), min(y1, y2)
             right, bottom = max(x1, x2), max(y1, y2)
             if right - left < 4 or bottom - top < 4:
                 return
             obj = {"kind": self.tool, "box": (left, top, right, bottom)}
+        elif self.tool == "ellipse":
+            left, top = min(x1, x2), min(y1, y2)
+            right, bottom = max(x1, x2), max(y1, y2)
+            if right - left < 4 or bottom - top < 4:
+                return
+            obj = {"kind": "cutout_ellipse", "box": (left, top, right, bottom)}
+        elif self.tool == "lasso":
+            points = list(d.get("points", []))
+            if len(points) < 3:
+                return
+            xs = [p[0] for p in points]
+            ys = [p[1] for p in points]
+            if max(xs) - min(xs) < 4 or max(ys) - min(ys) < 4:
+                return
+            obj = {"kind": "cutout_lasso", "points": points}
         if obj is None:
             return
         self._add_object(obj)
+
+    def _place_sticker(self, x, y):
+        sx, sy = self._rel(x, y)
+        size = {"thin": 32, "medium": 48, "thick": 64}.get(self.thickness, 48)
+        self._add_object(
+            {
+                "kind": "sticker",
+                "icon": self.sticker,
+                "center": (sx, sy),
+                "size": size,
+                "color": self.color,
+            }
+        )
 
     def _place_stamp(self, x, y):
         sx, sy = self._rel(x, y)
@@ -1694,9 +2390,27 @@ class Overlay:
             }
         )
 
+    def _set_work_photo(self, image):
+        """Reuse the Tk preview instead of rebuilding it on each drag."""
+        preview = checkerboard_preview(image)
+        if self.photo is not None:
+            try:
+                if self.photo_size != preview.size:
+                    self.photo._PhotoImage__photo.configure(
+                        width=preview.width, height=preview.height
+                    )
+                    self.photo._PhotoImage__size = preview.size
+                    self.photo_size = preview.size
+                self.photo.paste(preview)
+                return
+            except Exception:
+                pass
+        self.photo = ImageTk.PhotoImage(preview)
+        self.photo_size = preview.size
+
     def _render(self):
         image = add_grain(self.work, self.grain_strength) if self.grain else self.work
-        self.photo = ImageTk.PhotoImage(image)
+        self._set_work_photo(image)
         self.canvas.itemconfigure(self.work_item, image=self.photo)
 
     def _undo(self):
@@ -1711,10 +2425,20 @@ class Overlay:
         self._render()
 
     def _ctrl_key(self, event):
-        # Physical and injected Ctrl+Z; match the virtual key, not the keysym.
-        if event.keycode == 0x5A:
+        # Physical and injected Ctrl shortcuts; match virtual keys, not keysyms.
+        if self.text_edit or self._typing_focus():
+            return
+        keycode = getattr(event, "keycode", 0)
+        if keycode == 0x5A:
             self._undo()
             return "break"
+        if self.panel is not None and self.work is not None:
+            if keycode == 0x43:
+                self._act("copy")
+                return "break"
+            if keycode == 0x53:
+                self._act("save")
+                return "break"
 
     def _typing_focus(self):
         try:
@@ -1743,7 +2467,11 @@ class Overlay:
         if state & (0x0004 | 0x0008 | 0x20000):  # Ctrl / Alt
             return
         keycode = getattr(event, "keycode", 0)
-        if keycode == 87:
+        if keycode == 67:
+            if self.magnifier_args and not self.drawing:
+                if self._copy_magnifier_hex():
+                    return "break"
+        elif keycode == 87:
             if self.panel is not None:
                 self._toggle_wrap()
                 return "break"
@@ -1786,12 +2514,79 @@ class Overlay:
 
     def _toggle_wrap(self):
         self.wrap = not self.wrap
-        if self.wrap_button is not None:
-            self.wrap_button.configure(
-                bg=theme.HOVER if self.wrap else theme.CARD,
-                fg=theme.ACCENT if self.wrap else theme.TEXT,
-                font=theme.FONT_BOLD_SMALL if self.wrap else theme.FONT_SMALL,
+        self._set_panel_button_active(self.wrap_button, self.wrap)
+        if self.wrap_row is not None:
+            if self.wrap:
+                self.wrap_row.pack(fill="x", padx=10, pady=(0, 5))
+            else:
+                self.wrap_row.pack_forget()
+            if self.panel is not None and not self.collapsed:
+                self._measure_panel()
+                self.panel_full_size = self.panel_size
+                self._place_panel()
+                self._raise_panel()
+
+    def _select_wrap_preset(self, index):
+        if not (0 <= index < len(WRAP_GRADIENTS)):
+            return
+        self.wrap_preset = index
+        for i, (holder, ring) in self.wrap_preset_buttons.items():
+            holder.itemconfigure(
+                ring, outline=theme.ACCENT if i == index else theme.BORDER, width=2 if i == index else 1
             )
+        if self.wrap_preset_label is not None:
+            self.wrap_preset_label.configure(text=WRAP_GRADIENTS[index][0])
+
+    def _select_wrap_frame(self, frame):
+        if frame not in WRAP_FRAMES:
+            return
+        self.wrap_frame = frame
+        for key, button in self.frame_buttons.items():
+            self._set_panel_button_active(button, key == frame)
+
+    def _select_sticker(self, icon):
+        if icon not in dict(STICKERS):
+            return
+        self.sticker = icon
+        for key, button in self.sticker_buttons.items():
+            self._set_panel_button_active(button, key == icon)
+        if self.tool != "sticker" and self.panel is not None and "sticker" in self.tool_buttons:
+            self._select_tool("sticker")
+
+    def _smart_trim(self):
+        if self.panel is None or not self.box or self.work is None:
+            return
+        source = self.base if self.base is not None else self.work
+        w, h = source.size
+        trim = smart_trim_box(source, padding=16)
+        if trim == (0, 0, w, h):
+            return
+        tx1, ty1, tx2, ty2 = trim
+        x1, y1, x2, y2 = self.box
+        new_box = (x1 + tx1, y1 + ty1, x1 + tx2, y1 + ty2)
+        self.box = new_box
+        if self.shot is not None:
+            self.base = self.shot.crop(new_box).copy()
+        elif self.base is not None:
+            self.base = self.base.crop(trim)
+        for obj in self.objects:
+            move_object(obj, -tx1, -ty1)
+        self.work = render_objects(self.base, self.objects) if self.base is not None else self.work.crop(trim)
+        self.undo_stack = []
+        self._clear_ruler()
+        self._select_object(None)
+        self._render()
+        self.canvas.coords(self.work_item, new_box[0], new_box[1])
+        self.canvas.coords(self.outline, *selection_outline_coords(new_box))
+        self._update_handles()
+        if self.panel_size_label is not None:
+            self.panel_size_label.configure(text=f"{tx2 - tx1} × {ty2 - ty1}")
+        if self.on_region:
+            self.on_region(
+                (self.vx + new_box[0], self.vy + new_box[1], self.vx + new_box[2], self.vy + new_box[3])
+            )
+        self._measure_panel()
+        self._place_panel()
 
     def _select_color(self, color):
         if self.text_edit:
@@ -1807,36 +2602,31 @@ class Overlay:
             self._commit_text()
         self.thickness = key
         for name, button in self.thickness_buttons.items():
-            active = name == key
-            button.configure(
-                bg=theme.HOVER if active else theme.CARD,
-                fg=theme.ACCENT if active else theme.TEXT,
-                font=theme.FONT_BOLD_SMALL if active else theme.FONT_SMALL,
-            )
+            self._set_panel_button_active(button, name == key)
 
     def _select_tool(self, key):
         if self.text_edit:
             self._commit_text()
         self.tool = None if self.tool == key else key
         for name, button in self.tool_buttons.items():
-            active = name == self.tool
-            button.configure(
-                bg=theme.HOVER if active else theme.CARD,
-                fg=theme.ACCENT if active else theme.TEXT,
-                font=theme.FONT_BOLD_SMALL if active else theme.FONT_SMALL,
-            )
+            self._set_panel_button_active(button, name == self.tool)
         self.canvas.configure(
             cursor="crosshair" if self.tool and self.tool != "select" else "arrow"
         )
         self._hide_picker()
+        self._hide_magnifier()
+        if self.tool != "ruler":
+            self._clear_ruler()
         if self.tool != "select":
             self._select_object(None)
         if self.panel is not None:
             text = "Рисуйте по выделению   ·   V — выбор   ·   Ctrl+Z — отменить   ·   W — обёртка   ·   G — шум   ·   Esc — закрыть"
             if self.tool == "picker":
-                text = "Пипетка: клик — скопировать HEX цвета   ·   Esc — закрыть"
+                text = "Пипетка: клик — скопировать HEX   ·   C — скопировать HEX под курсором   ·   Esc — закрыть"
             elif self.tool == "stamp":
                 text = "Штамп: клик — поставить номер   ·   Ctrl+Z — отменить   ·   Esc — закрыть"
+            elif self.tool == "sticker":
+                text = "Стикер: выберите иконку и кликните по выделению   ·   V — двигать и масштабировать   ·   Esc — закрыть"
             elif self.tool == "brush":
                 text = "Кисть: рисуйте от руки активным цветом   ·   Ctrl+Z — отменить   ·   Esc — закрыть"
             elif self.tool == "highlighter":
@@ -1845,8 +2635,18 @@ class Overlay:
                 text = "Выбор: клик — выделить, тяните — переместить, уголки — масштаб, Delete — удалить, двойной клик — текст   ·   Esc — закрыть"
             elif self.tool == "text":
                 text = "Текст: клик — ввести текст, Enter — вставить   ·   Esc — закрыть"
+            elif self.tool == "blur":
+                text = "Мозаика: растяните область — пиксели скроют данные   ·   Esc — закрыть"
+            elif self.tool == "gaussian":
+                text = "Блюр: растяните область — мягкое размытие скроет данные   ·   Esc — закрыть"
             elif self.tool == "spotlight":
-                text = "Акцент: выделите область, остальное затемнится   ·   Esc — закрыть"
+                text = "Мульти-акцент: тяните несколько зон — остальное затемнится   ·   Esc — закрыть"
+            elif self.tool == "ellipse":
+                text = "Фигурное выделение (Круг): растяните овал — фон станет прозрачным   ·   Esc — закрыть"
+            elif self.tool == "lasso":
+                text = "Лассо: обведите область от руки — фон станет прозрачным   ·   Esc — закрыть"
+            elif self.tool == "ruler":
+                text = "Линейка: наведите на элемент — расстояния до его границ в px   ·   Esc — закрыть"
             self.canvas.itemconfigure(self.hint, text=text)
         self._raise_panel()
 
@@ -1865,6 +2665,115 @@ class Overlay:
                 self.canvas.delete(item)
         self.pick_bg = self.pick_swatch = self.pick_text = None
 
+    def _show_magnifier(self, source, sx, sy, copied=False):
+        canvas = getattr(self, "canvas", None)
+        win = getattr(self, "win", None)
+        if canvas is None or source is None or win is None:
+            return
+        cell_w, cell_h = MAG_SIZE, MAG_SIZE + MAG_BAR
+        sx = min(max(int(sx), 0), source.width - 1)
+        sy = min(max(int(sy), 0), source.height - 1)
+        key = (id(source), sx, sy, bool(copied))
+        if key == self._magnifier_key and self.magnifier_item is not None and canvas.type(self.magnifier_item):
+            self._position_magnifier(sx, sy, cell_w, cell_h)
+            return
+        mag = magnifier_image(source, sx, sy, copied=copied)
+        if self.magnifier_photo is None:
+            self.magnifier_photo = ImageTk.PhotoImage(mag)
+        else:
+            try:
+                self.magnifier_photo.paste(mag)
+            except Exception:
+                self.magnifier_photo = ImageTk.PhotoImage(mag)
+        self._magnifier_key = key
+        self.magnifier_args = (source, sx, sy)
+        if self.magnifier_item is None or not canvas.type(self.magnifier_item):
+            self.magnifier_item = canvas.create_image(0, 0, anchor="nw", image=self.magnifier_photo)
+        else:
+            canvas.itemconfigure(self.magnifier_item, image=self.magnifier_photo)
+        self._position_magnifier(sx, sy, cell_w, cell_h)
+
+    def _position_magnifier(self, sx, sy, cell_w, cell_h):
+        canvas = self.canvas
+        x = min(max(sx + 22, 4), max(4, self.vw - cell_w - 4))
+        y = min(max(sy + 22, 4), max(4, self.vh - cell_h - 4))
+        if sx + 22 + cell_w > self.vw:
+            x = max(4, sx - cell_w - 22)
+        if sy + 22 + cell_h > self.vh:
+            y = max(4, sy - cell_h - 22)
+        canvas.coords(self.magnifier_item, x, y)
+        canvas.tag_raise(self.magnifier_item)
+
+    def _hide_magnifier(self):
+        canvas = getattr(self, "canvas", None)
+        if canvas is not None and self.magnifier_item is not None:
+            try:
+                canvas.delete(self.magnifier_item)
+            except Exception:
+                pass
+        self.magnifier_item = None
+        self.magnifier_photo = None
+        self.magnifier_args = None
+        self._magnifier_key = None
+
+    def _copy_magnifier_hex(self):
+        args = self.magnifier_args
+        if not args:
+            return None
+        source, sx, sy = args
+        color = image_hex(source, sx, sy)
+        pyperclip.copy(color)
+        if getattr(self, "win", None) is not None:
+            self._show_magnifier(source, sx, sy, copied=True)
+        return color
+
+    def _clear_ruler(self):
+        canvas = getattr(self, "canvas", None)
+        if canvas is not None:
+            for item in self.ruler_items:
+                try:
+                    canvas.delete(item)
+                except Exception:
+                    pass
+        self.ruler_items = []
+
+    def _show_ruler(self, x, y):
+        canvas = getattr(self, "canvas", None)
+        if canvas is None or self.work is None or not self.box:
+            return
+        self._clear_ruler()
+        bx, by = self.box[0], self.box[1]
+        rx, ry = self._rel(x, y)
+        left, top, right, bottom = measure_extent(self.work, rx, ry)
+        cx, cy = bx + rx, by + ry
+        color = theme.ACCENT
+        items = [
+            canvas.create_line(bx + left, cy, bx + right, cy, fill=color, width=1),
+            canvas.create_line(cx, by + top, cx, by + bottom, fill=color, width=1),
+        ]
+        for px in (bx + left, bx + right):
+            items.append(canvas.create_line(px, cy - 4, px, cy + 4, fill=color, width=1))
+        for py in (by + top, by + bottom):
+            items.append(canvas.create_line(cx - 4, py, cx + 4, py, fill=color, width=1))
+        items.append(canvas.create_rectangle(cx - 3, cy - 3, cx + 3, cy + 3, outline=color, width=1))
+        label = (
+            f"←{rx - left} →{right - rx} px   ↑{ry - top} ↓{bottom - ry} px"
+        )
+        tx = min(max(cx + 10, 4), max(4, self.vw - 220))
+        ty = min(max(cy - 26, 4), max(4, self.vh - 24))
+        items.append(
+            canvas.create_rectangle(
+                tx - 4, ty - 3, tx + len(label) * 7 + 6, ty + 17,
+                fill=theme.CARD, outline=theme.BORDER,
+            )
+        )
+        items.append(
+            canvas.create_text(tx, ty + 7, anchor="w", text=label, fill=theme.TEXT, font=theme.MONO)
+        )
+        self.ruler_items = items
+        if getattr(self, "hint", None):
+            canvas.tag_raise(self.hint)
+
     def _motion(self, event):
         if self.panel is None:
             if not self.start:
@@ -1875,27 +2784,13 @@ class Overlay:
         if self.tool is None:
             self._update_cursor(event.x, event.y)
             return
-        if self.tool != "picker":
+        if self.tool == "picker":
+            self._show_magnifier(self.shot, event.x, event.y)
             return
-        color = self._hex_at(event.x, event.y)
-        x = min(max(event.x + 14, 4), self.vw - 108)
-        y = min(max(event.y + 14, 4), self.vh - 34)
-        if self.pick_bg is None:
-            self.pick_bg = self.canvas.create_rectangle(
-                x, y, x + 104, y + 26, fill="#111111", outline=theme.BORDER
-            )
-            self.pick_swatch = self.canvas.create_rectangle(
-                x + 5, y + 5, x + 21, y + 21, fill=color, outline="#FFFFFF"
-            )
-            self.pick_text = self.canvas.create_text(
-                x + 27, y + 13, anchor="w", text=color, fill=theme.TEXT, font=theme.MONO
-            )
-        else:
-            self.canvas.coords(self.pick_bg, x, y, x + 104, y + 26)
-            self.canvas.coords(self.pick_swatch, x + 5, y + 5, x + 21, y + 21)
-            self.canvas.itemconfigure(self.pick_swatch, fill=color)
-            self.canvas.coords(self.pick_text, x + 27, y + 13)
-            self.canvas.itemconfigure(self.pick_text, text=color)
+        if self.tool == "ruler":
+            if self._inside(event.x, event.y):
+                self._show_ruler(event.x, event.y)
+            return
 
     def _pick(self, x, y):
         color = self._hex_at(x, y)
@@ -1918,17 +2813,13 @@ class Overlay:
 
     def _toggle_grain(self):
         self.grain = not self.grain
-        if self.grain_button is not None:
-            self.grain_button.configure(
-                bg=theme.HOVER if self.grain else theme.CARD,
-                fg=theme.ACCENT if self.grain else theme.TEXT,
-                font=theme.FONT_BOLD_SMALL if self.grain else theme.FONT_SMALL,
-            )
+        self._set_panel_button_active(self.grain_button, self.grain)
         self._render()
 
     def _toggle_collapsed(self):
         if self.panel is None:
             return
+        self._hide_tooltip()
         self.collapsed = not self.collapsed
         if self.collapsed:
             self.panel_body.pack_forget()
@@ -1973,67 +2864,248 @@ class Overlay:
         try:
             frame.update_idletasks()
             self.panel_size = (frame.winfo_reqwidth(), frame.winfo_reqheight())
+            if getattr(self, "panel_style", "expanded") != "minimal" and self.panel_rows:
+                self.panel_copy_center = self._compute_copy_center()
         except Exception:
             pass
 
-    def _panel_button(self, bar, text, command, primary=False):
+    def _compute_copy_center(self):
+        button = self.panel_copy_button
+        body = self.panel_body
+        bar = self.panel_main_bar
+        if button is None or body is None or bar is None:
+            return getattr(self, "panel_copy_center", 0) or self.panel_size[0] / 2
+        try:
+            body_w = body.winfo_reqwidth()
+            bar_w = bar.winfo_reqwidth()
+            bar_x = max(0, (body_w - bar_w) // 2)
+            for row in self.panel_rows:
+                row_x = max(0, (bar_w - row.winfo_reqwidth()) // 2)
+                offset = 0
+                for child in row.pack_slaves():
+                    padx = child.pack_info().get("padx", 0)
+                    if isinstance(padx, (tuple, list)):
+                        left, right = (int(v) for v in padx)
+                    else:
+                        left = right = int(padx)
+                    if child is button:
+                        return (
+                            1
+                            + bar_x
+                            + row_x
+                            + offset
+                            + left
+                            + button.winfo_reqwidth() / 2
+                        )
+                    offset += left + child.winfo_reqwidth() + right
+        except Exception:
+            pass
+        return getattr(self, "panel_copy_center", 0) or self.panel_size[0] / 2
+
+    def _panel_button(self, bar, text, command, primary=False, icon=False):
+        if icon:
+            return tk.Button(
+                bar,
+                text=text,
+                command=command,
+                bd=0,
+                relief="flat",
+                highlightthickness=0,
+                takefocus=0,
+                bg=theme.WHITE_PILL if primary else theme.CARD,
+                fg=theme.ON_WHITE if primary else theme.TEXT,
+                activebackground=theme.WHITE_PILL_HOVER if primary else theme.HOVER,
+                activeforeground=theme.ON_WHITE if primary else theme.TEXT,
+                font=PANEL_ICON_FONT,
+                width=2,
+                padx=4,
+                pady=0,
+                cursor="hand2",
+            )
         return tk.Button(
             bar,
             text=text,
             command=command,
             bd=0,
             relief="flat",
-            highlightthickness=0,
+            highlightthickness=0 if primary else 1,
+            highlightbackground=theme.BORDER,
+            highlightcolor=theme.BORDER,
             takefocus=0,
-            bg=theme.ACCENT if primary else theme.CARD,
-            fg="white" if primary else theme.TEXT,
-            activebackground=theme.ACCENT_HOVER if primary else theme.HOVER,
-            activeforeground="white" if primary else theme.TEXT,
+            bg=theme.WHITE_PILL if primary else theme.CARD,
+            fg=theme.ON_WHITE if primary else theme.TEXT,
+            activebackground=theme.WHITE_PILL_HOVER if primary else theme.HOVER,
+            activeforeground=theme.ON_WHITE if primary else theme.TEXT,
             font=theme.FONT_BOLD if primary else theme.FONT_SMALL,
-            padx=20 if primary else 8,
-            pady=8 if primary else 4,
+            padx=18 if primary else 7,
+            pady=8 if primary else 5,
             cursor="hand2",
         )
+
+    def _set_panel_button_active(self, button, active):
+        if button is None:
+            return
+        try:
+            options = {
+                "bg": theme.HOVER if active else theme.CARD,
+                "fg": theme.ACCENT if active else theme.TEXT,
+            }
+            if getattr(self, "panel_style", "expanded") != "minimal":
+                options["font"] = theme.FONT_BOLD_SMALL if active else theme.FONT_SMALL
+            button.configure(**options)
+        except Exception:
+            pass
+
+    def _panel_item_command(self, key):
+        if key in TOOL_KEYS:
+            return lambda k=key: self._select_tool(k)
+        if key == "wrap":
+            return self._toggle_wrap
+        if key == "grain":
+            return self._toggle_grain
+        if key == "undo":
+            return self._undo
+        if key == "trim":
+            return self._smart_trim
+        if key == "copy":
+            return lambda: self._act("copy")
+        if key == "save":
+            return lambda: self._act("save")
+        if key == "pin":
+            return lambda: self._act("pin")
+        if key == "collapse":
+            return self._toggle_collapsed
+        return lambda: None
+
+    def _register_panel_item(self, key, button):
+        self.panel_buttons[key] = button
+        if key in TOOL_KEYS:
+            self.tool_buttons[key] = button
+        elif key == "wrap":
+            self.wrap_button = button
+        elif key == "grain":
+            self.grain_button = button
+
+    def _apply_panel_button_states(self):
+        for key, button in self.tool_buttons.items():
+            self._set_panel_button_active(button, key == self.tool)
+        self._set_panel_button_active(self.wrap_button, self.wrap)
+        self._set_panel_button_active(self.grain_button, self.grain)
+
+    def _panel_tooltip(self, key):
+        label = config.PANEL_ITEM_LABELS.get(key, key)
+        hotkey = PANEL_HOTKEYS.get(key)
+        return f"{label} ({hotkey})" if hotkey else label
+
+    def _bind_tooltip(self, button, text):
+        button.bind(
+            "<Enter>",
+            lambda _e, b=button, t=text: self._show_tooltip(b, t),
+            add="+",
+        )
+        button.bind("<Leave>", lambda _e: self._hide_tooltip(), add="+")
+
+    def _show_tooltip(self, button, text):
+        self._hide_tooltip()
+        try:
+            parent = self.panel or self.win or self.master
+            if parent is None or not text:
+                return
+            tip = tk.Toplevel(parent)
+            tip.withdraw()
+            tip.overrideredirect(True)
+            tip.attributes("-topmost", True)
+            tip.configure(bg=theme.BORDER)
+            label = tk.Label(
+                tip,
+                text=text,
+                bg=theme.CARD,
+                fg=theme.TEXT,
+                font=theme.FONT_SMALL,
+                padx=8,
+                pady=4,
+            )
+            label.pack(padx=1, pady=1)
+            tip.update_idletasks()
+            bw = max(1, button.winfo_width())
+            bh = max(1, button.winfo_height())
+            bx = button.winfo_rootx()
+            by = button.winfo_rooty()
+            tw, th = tip.winfo_reqwidth(), tip.winfo_reqheight()
+            tx = bx + bw + 6
+            if tx + tw > self.vx + self.vw - 4:
+                tx = bx - tw - 6
+            tx = min(max(tx, self.vx + 4), max(self.vx + 4, self.vx + self.vw - tw - 4))
+            ty = min(
+                max(by + (bh - th) // 2, self.vy + 4),
+                max(self.vy + 4, self.vy + self.vh - th - 4),
+            )
+            tip.geometry(f"{tw}x{th}+{tx}+{ty}")
+            tip.deiconify()
+            self.tooltip = tip
+            self.tooltip_label = label
+            self.tooltip_text = text
+        except Exception:
+            self._hide_tooltip()
+
+    def _hide_tooltip(self):
+        tip = getattr(self, "tooltip", None)
+        if tip is not None:
+            try:
+                tip.destroy()
+            except Exception:
+                pass
+        self.tooltip = None
+        self.tooltip_label = None
+        self.tooltip_text = None
 
     def _place_panel(self):
         panel = self.panel
         if panel is None or not self.box or not getattr(self, "panel_size", (0, 0))[0]:
             return
         pw, ph = self.panel_size
-        full_pw, full_ph = getattr(self, "panel_full_size", (0, 0))
-        if full_pw <= 0 or full_ph <= 0:
-            full_pw, full_ph = pw, ph
-        anchor_x = self.panel_anchor[0] if self.panel_anchor else self.vx + self.box[2]
-        x, y = panel_position(
-            anchor_x,
-            self.box,
-            full_pw,
-            full_ph,
-            self.vx,
-            self.vy,
-            self.vw,
-            self.vh,
-            center=self.panel_copy_center,
-        )
-        if self.collapsed:
-            # Keep the mini button's right edge on the full panel's right edge.
-            x = x + full_pw - pw
-            _, y = panel_position(
+        if getattr(self, "panel_style", "expanded") == "minimal":
+            x, y = compact_panel_position(
+                self.box, pw, ph, self.vx, self.vy, self.vw, self.vh
+            )
+        else:
+            full_pw, full_ph = getattr(self, "panel_full_size", (0, 0))
+            if full_pw <= 0 or full_ph <= 0:
+                full_pw, full_ph = pw, ph
+            anchor_x = self.panel_anchor[0] if self.panel_anchor else self.vx + self.box[2]
+            x, y = panel_position(
                 anchor_x,
                 self.box,
-                pw,
-                ph,
+                full_pw,
+                full_ph,
                 self.vx,
                 self.vy,
                 self.vw,
                 self.vh,
+                center=self.panel_copy_center,
             )
+            if self.collapsed:
+                # Keep the mini button's right edge on the full panel's right edge.
+                x = x + full_pw - pw
+                _, y = panel_position(
+                    anchor_x,
+                    self.box,
+                    pw,
+                    ph,
+                    self.vx,
+                    self.vy,
+                    self.vw,
+                    self.vh,
+                )
         try:
             panel.geometry(f"{pw}x{ph}+{x}+{y}")
             # Flush before raising: raising inside a button click drops a pending move.
             panel.update_idletasks()
         except Exception:
             pass
+        _round_panel_region(
+            panel, 18 if getattr(self, "panel_style", "expanded") == "minimal" else 24
+        )
         self._raise_panel()
 
     def _show_panel(self, x1, y1, x2, y2):
@@ -2047,6 +3119,27 @@ class Overlay:
         self.panel = panel
         self.collapsed = False
         self.panel_size_label = None
+        self.tool_buttons = {}
+        self.panel_buttons = {}
+        self.wrap_button = None
+        self.grain_button = None
+        self.color_buttons = {}
+        self.thickness_buttons = {}
+        self.sticker_buttons = {}
+        self.wrap_preset_buttons = {}
+        self.frame_buttons = {}
+        self.wrap_row = None
+        self.panel_rows = []
+        self.panel_main_bar = None
+        self.panel_copy_button = None
+        self.panel_copy_center = 0
+        self._hide_tooltip()
+
+        active = []
+        for key in getattr(self, "panel_items", config.PANEL_DEFAULT_ORDER):
+            if key in config.PANEL_ITEM_LABELS and key not in active:
+                active.append(key)
+
         frame = tk.Frame(panel, bg=theme.BORDER)
         frame.pack()
         self.panel_frame = frame
@@ -2055,52 +3148,61 @@ class Overlay:
         self.panel_body = body
         bar = tk.Frame(body, bg=theme.CARD)
         bar.pack()
-        self.panel_size_label = tk.Label(
-            bar, text=f"{x2 - x1} × {y2 - y1}", bg=theme.CARD, fg=theme.MUTED, font=theme.MONO
-        )
-        self.panel_size_label.pack(side="left", padx=(10, 6), pady=5)
+        self.panel_main_bar = bar
 
-        for key, text in TOOLS:
-            button = self._panel_button(bar, text, lambda k=key: self._select_tool(k))
-            button.pack(side="left", padx=(0, 3), pady=4)
-            self.tool_buttons[key] = button
-        self.wrap_button = self._panel_button(bar, "Обёртка (W)", self._toggle_wrap)
-        self.wrap_button.pack(side="left", padx=(0, 3), pady=4)
-        if self.wrap:
-            self.wrap_button.configure(
-                bg=theme.HOVER, fg=theme.ACCENT, font=theme.FONT_BOLD_SMALL
+        if getattr(self, "panel_style", "expanded") == "minimal":
+            bar.configure(padx=4, pady=3)
+            for key in active:
+                button = self._panel_button(
+                    bar,
+                    PANEL_ICONS.get(key, "•"),
+                    self._panel_item_command(key),
+                    primary=(key == "copy"),
+                    icon=True,
+                )
+                button.pack(side="top")
+                self._register_panel_item(key, button)
+                self._bind_tooltip(button, self._panel_tooltip(key))
+                if key == "dnd":
+                    button.bind("<ButtonPress-1>", self._start_dnd)
+            self._apply_panel_button_states()
+            self.panel_pill = self._panel_button(
+                frame, "▸", self._toggle_collapsed, icon=True
             )
-        self.grain_button = self._panel_button(bar, "Шум (G)", self._toggle_grain)
-        self.grain_button.pack(side="left", padx=(0, 3), pady=4)
-        if self.grain:
-            self.grain_button.configure(
-                bg=theme.HOVER, fg=theme.ACCENT, font=theme.FONT_BOLD_SMALL
-            )
-        self._panel_button(bar, "Отменить", self._undo).pack(side="left", padx=(0, 3), pady=4)
+            self._bind_tooltip(self.panel_pill, "Развернуть (H)")
+            frame.update_idletasks()
+            pw, ph = frame.winfo_reqwidth(), frame.winfo_reqheight()
+            self.panel_size = (pw, ph)
+            self.panel_full_size = (pw, ph)
+            self.panel_copy_center = 0
+            self._place_panel()
+            panel.deiconify()
+            self._raise_panel()
+            return
 
-        tk.Frame(bar, bg=theme.BORDER, width=1).pack(side="left", fill="y", padx=5, pady=6)
-
-        copy_button = self._panel_button(
-            bar, "Копировать", lambda: self._act("copy"), primary=True
-        )
-        copy_button.pack(side="left", padx=(0, 3), pady=4)
-        for text, action in (("Сохранить", "save"), ("Закрепить", "pin")):
-            self._panel_button(bar, text, lambda a=action: self._act(a)).pack(
-                side="left", padx=(0, 3), pady=4
-            )
-        self._panel_button(bar, "−", self._toggle_collapsed).pack(
-            side="left", padx=(0, 3), pady=4
-        )
-        tk.Label(
-            bar, text="Esc", bg=theme.CARD, fg=theme.MUTED, font=(theme.FONT_FAMILY, 8)
-        ).pack(side="left", padx=(4, 8))
+        rows = self.panel_rows
+        row_groups = getattr(self, "panel_layout", None) or config.active_panel_rows({})
+        for keys in row_groups:
+            if not keys:
+                continue
+            current_row = tk.Frame(bar, bg=theme.CARD)
+            current_row.pack(anchor="center")
+            rows.append(current_row)
+            for key in keys:
+                label = PANEL_BUTTON_LABELS.get(key) or config.PANEL_ITEM_LABELS[key]
+                button = self._panel_button(
+                    bar, label, self._panel_item_command(key), primary=(key == "copy")
+                )
+                button.pack(in_=current_row, side="left", padx=(0, 3), pady=2)
+                self._register_panel_item(key, button)
+        self.panel_copy_button = self.panel_buttons.get("copy")
+        self._apply_panel_button_states()
 
         palette = tk.Frame(body, bg=theme.CARD)
         palette.pack(fill="x", padx=10, pady=(0, 5))
         tk.Label(
             palette, text="Цвет:", bg=theme.CARD, fg=theme.MUTED, font=theme.FONT_SMALL
         ).pack(side="left", padx=(0, 6))
-        self.color_buttons = {}
         for _name, color in COLORS:
             swatch = tk.Canvas(
                 palette,
@@ -2121,7 +3223,6 @@ class Overlay:
         tk.Label(
             palette, text="Толщина:", bg=theme.CARD, fg=theme.MUTED, font=theme.FONT_SMALL
         ).pack(side="left", padx=(2, 6))
-        self.thickness_buttons = {}
         for key, label in THICKNESSES:
             button = self._panel_button(
                 palette, label, lambda k=key: self._select_thickness(k)
@@ -2129,39 +3230,153 @@ class Overlay:
             button.pack(side="left", padx=(0, 3))
             self.thickness_buttons[key] = button
         self._select_thickness(self.thickness)
+
+        tk.Frame(palette, bg=theme.BORDER, width=1).pack(side="left", fill="y", padx=6, pady=2)
+        tk.Label(
+            palette, text="Стикер:", bg=theme.CARD, fg=theme.MUTED, font=theme.FONT_SMALL
+        ).pack(side="left", padx=(2, 6))
+        for key, glyph in STICKERS:
+            button = self._panel_button(
+                palette, glyph, lambda k=key: self._select_sticker(k)
+            )
+            button.pack(side="left", padx=(0, 3))
+            self.sticker_buttons[key] = button
+        for key, button in self.sticker_buttons.items():
+            self._set_panel_button_active(button, key == self.sticker)
+
+        tk.Frame(palette, bg=theme.BORDER, width=1).pack(side="left", fill="y", padx=6, pady=2)
+        self.panel_size_label = tk.Label(
+            palette,
+            text=f"{x2 - x1} × {y2 - y1}",
+            bg=theme.CARD,
+            fg=theme.MUTED,
+            font=theme.MONO,
+        )
+        self.panel_size_label.pack(side="left", padx=(2, 8))
+
+        self.wrap_row = tk.Frame(body, bg=theme.CARD)
+        tk.Label(
+            self.wrap_row, text="Градиент:", bg=theme.CARD, fg=theme.MUTED, font=theme.FONT_SMALL
+        ).pack(side="left", padx=(0, 6))
+        for i, (name, colors) in enumerate(WRAP_GRADIENTS):
+            holder = tk.Canvas(
+                self.wrap_row, width=36, height=22, bg=theme.CARD,
+                highlightthickness=0, cursor="hand2",
+            )
+            holder.pack(side="left", padx=(0, 4))
+            for k, rgb in enumerate(colors):
+                x0 = 3 + k * 8
+                holder.create_rectangle(
+                    x0, 3, x0 + 8, 19,
+                    fill="#{:02X}{:02X}{:02X}".format(*rgb), outline="",
+                )
+            ring = holder.create_rectangle(1, 1, 35, 21, outline=theme.BORDER, width=1)
+            holder.bind("<Button-1>", lambda _e, idx=i: self._select_wrap_preset(idx))
+            self.wrap_preset_buttons[i] = (holder, ring)
+        self.wrap_preset_label = tk.Label(
+            self.wrap_row, text="", bg=theme.CARD, fg=theme.TEXT, font=theme.FONT_SMALL
+        )
+        self.wrap_preset_label.pack(side="left", padx=(2, 10))
+        tk.Frame(self.wrap_row, bg=theme.BORDER, width=1).pack(side="left", fill="y", padx=6, pady=2)
+        tk.Label(
+            self.wrap_row, text="Рамка:", bg=theme.CARD, fg=theme.MUTED, font=theme.FONT_SMALL
+        ).pack(side="left", padx=(0, 6))
+        for key, label in WRAP_FRAME_LABELS:
+            button = self._panel_button(
+                self.wrap_row, label, lambda k=key: self._select_wrap_frame(k)
+            )
+            button.pack(side="left", padx=(0, 3))
+            self.frame_buttons[key] = button
+        self._select_wrap_preset(self.wrap_preset)
+        self._select_wrap_frame(self.wrap_frame)
+        if self.wrap:
+            self.wrap_row.pack(fill="x", padx=10, pady=(0, 5))
+
         self.panel_pill = self._panel_button(frame, "Панель ▸", self._toggle_collapsed)
 
-        frame.update_idletasks()
-        pw, ph = frame.winfo_reqwidth(), frame.winfo_reqheight()
-        copy_center = pw / 2
-        offset = 0
-        for child in bar.pack_slaves():
-            padx = child.pack_info().get("padx", 0)
-            if isinstance(padx, (tuple, list)):
-                left, right = (int(v) for v in padx)
-            else:
-                left = right = int(padx)
-            if child is copy_button:
-                copy_center = 1 + offset + left + copy_button.winfo_reqwidth() / 2
-                break
-            offset += left + child.winfo_reqwidth() + right
-        self.panel_size = (pw, ph)
-        self.panel_full_size = (pw, ph)
-        self.panel_copy_center = copy_center
+        self._measure_panel()
+        self.panel_full_size = self.panel_size
+        if self.panel_copy_center <= 0:
+            self.panel_copy_center = self.panel_size[0] / 2
         self._place_panel()
         panel.deiconify()
         self._raise_panel()
 
+    def _start_dnd(self, event=None):
+        if self.work is None or self.win is None:
+            return "break"
+        if self.text_edit:
+            self._commit_text()
+        try:
+            image = self.work.copy()
+            if self.wrap:
+                image = wrap_image(
+                    image,
+                    padding=self.wrap_padding,
+                    radius=self.wrap_radius,
+                    gradient=self.wrap_preset,
+                    frame=self.wrap_frame,
+                )
+            if self.grain:
+                image = add_grain(image, self.grain_strength)
+            folder = os.path.join(tempfile.gettempdir(), "eclipse_dnd")
+            os.makedirs(folder, exist_ok=True)
+            # shortcut: one fixed temp PNG per process, overwritten on the next drag
+            path = os.path.join(folder, f"eclipse_{os.getpid()}.png")
+            image.save(path, "PNG")
+        except Exception:
+            self._set_hint("Не удалось подготовить файл для перетаскивания")
+            return "break"
+        win, panel = self.win, self.panel
+        win.withdraw()
+        if panel is not None:
+            panel.withdraw()
+        try:
+            dropped = dnd.drag_file(path)
+        except Exception:
+            dropped = False
+        if dropped:
+            self.close()
+        elif self.win is win:
+            try:
+                win.deiconify()
+                win.attributes("-topmost", True)
+                win.lift()
+                win.focus_force()
+                if panel is self.panel and panel is not None:
+                    panel.deiconify()
+                    self._raise_panel()
+            except Exception:
+                pass
+        return "break"
+
+    def _set_hint(self, text):
+        if getattr(self, "hint", None) is None:
+            return
+        try:
+            self.canvas.itemconfigure(self.hint, text=text)
+        except Exception:
+            pass
+
     def _act(self, action):
         if self.text_edit:
             self._commit_text()
+        meta = self._edit_meta() if action == "copy" else None
         image = self.work.copy()
         if self.wrap and action in ("copy", "save"):
             image = wrap_image(
-                image, padding=self.wrap_padding, radius=self.wrap_radius
+                image,
+                padding=self.wrap_padding,
+                radius=self.wrap_radius,
+                gradient=self.wrap_preset,
+                frame=self.wrap_frame,
             )
         if self.grain:
             image = add_grain(image, self.grain_strength)
+        if action in ("copy", "save") and not self.wrap:
+            image = crop_to_content(image)
+        if meta is not None:
+            image._eclipse_meta = meta
         pos = (self.vx + self.box[0], self.vy + self.box[1])
         self.close()
         self.master.after(0, lambda: self.on_action(action, image, pos))
