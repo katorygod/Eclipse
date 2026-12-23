@@ -4,7 +4,6 @@
 
 Весит всего **~32 МБ** одним автономным `.exe`-файлом, запускается мгновенно и расходует около **55 МБ** оперативной памяти или меньше.
 <img width="1920" height="1024" alt="{F8715BD0-D6E4-4598-88C2-C84621C2ABA6}" src="https://github.com/user-attachments/assets/a2981534-8f64-4ef1-9257-e19b266b5932" />
-<img width="1920" height="1015" alt="{3C915D5B-6417-4E2A-8CA0-4D92AB9396AE}" src="https://github.com/user-attachments/assets/aff0e4d7-d207-44a3-9b22-44bd3a52fd52" />
 
 ## Возможности
 
