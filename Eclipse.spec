@@ -1,7 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('assets', 'assets')]
+datas = [
+    ('assets/eclipse.ico', 'assets'),
+    ('assets/icon.ico', 'assets'),
+    ('assets/fonts/Unbounded-Bold.ttf', 'assets/fonts'),
+    ('assets/fonts/Inter-Regular.ttf', 'assets/fonts'),
+    ('assets/fonts/Inter-Medium.ttf', 'assets/fonts'),
+]
 binaries = []
 hiddenimports = ['pystray._win32']
 tmp_ret = collect_all('customtkinter')

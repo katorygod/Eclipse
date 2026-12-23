@@ -5,9 +5,11 @@ import sys
 def main():
     if sys.platform == "win32":
         try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            from eclipse.monitors import enable_dpi_awareness
+
+            enable_dpi_awareness()
         except Exception:
-            ctypes.windll.user32.SetProcessDPIAware()
+            pass
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Eclipse")
         except Exception:
